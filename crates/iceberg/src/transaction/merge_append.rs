@@ -205,25 +205,11 @@ mod tests {
     };
     use crate::transaction::tests::{
         append_files, apply_updates_to_table, collect_alive_files, commit_uuid_from,
-        make_data_file, make_v2_minimal_table, snapshot_id_from,
+        make_data_file, make_v2_minimal_table, merge_append_files, snapshot_id_from,
     };
     use crate::transaction::{Transaction, TransactionAction};
 
     // ─── helpers ────────────────────────────────────────────────────────────────
-
-    async fn merge_append_files(
-        table: crate::table::Table,
-        files: Vec<DataFile>,
-    ) -> crate::table::Table {
-        let tx = Transaction::new(&table);
-        let action = tx.merge_append().add_data_files(files);
-        let updates = Arc::new(action)
-            .commit(&table)
-            .await
-            .unwrap()
-            .take_updates();
-        apply_updates_to_table(&table, &updates)
-    }
 
     async fn manifest_count(table: &crate::table::Table) -> usize {
         table

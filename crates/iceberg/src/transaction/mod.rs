@@ -443,6 +443,17 @@ pub(crate) mod tests {
         apply_updates_to_table(&table, &updates)
     }
 
+    pub(crate) async fn merge_append_files(table: Table, files: Vec<DataFile>) -> Table {
+        let tx = Transaction::new(&table);
+        let action = tx.merge_append().add_data_files(files);
+        let updates = Arc::new(action)
+            .commit(&table)
+            .await
+            .unwrap()
+            .take_updates();
+        apply_updates_to_table(&table, &updates)
+    }
+
     pub(crate) fn snapshot_id_from(updates: &[TableUpdate]) -> i64 {
         for u in updates {
             if let TableUpdate::AddSnapshot { snapshot } = u {
