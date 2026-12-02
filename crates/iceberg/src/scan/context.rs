@@ -245,26 +245,15 @@ impl PlanContext {
         Ok(partition_filter)
     }
 
-    pub(crate) fn build_manifest_file_contexts(
+    pub(crate) fn append_manifest_file_contexts(
         &self,
-        data_range: &[ManifestFile],
-        delete_candidates: &[ManifestFile],
-        tx_data: Sender<ManifestEntryContext>,
-        delete_file_idx: DeleteFileIndex,
-        delete_file_tx: Sender<ManifestEntryContext>,
-    ) -> Result<Vec<Result<ManifestFileContext>>> {
-        // Schedule deletes first so blocked data entries cannot prevent the
-        // delete index from completing. Deletes can apply across page boundaries.
-        let deletes = delete_candidates
-            .iter()
-            .filter(|m| m.content == ManifestContentType::Deletes)
-            .map(|m| (m, &delete_file_tx));
-        let data = data_range
-            .iter()
-            .filter(|m| m.content == ManifestContentType::Data)
-            .map(|m| (m, &tx_data));
-        let mut filtered_mfcs = vec![];
-        for (manifest_file, tx) in deletes.chain(data) {
+        contexts: &mut Vec<Result<ManifestFileContext>>,
+        entries: &[ManifestFile],
+        content: ManifestContentType,
+        sender: &Sender<ManifestEntryContext>,
+        delete_file_idx: &DeleteFileIndex,
+    ) -> Result<()> {
+        for manifest_file in entries.iter().filter(|m| m.content == content) {
             let partition_bound_predicate = if self.predicate.is_some() {
                 let partition_bound_predicate = self.get_partition_filter(manifest_file)?;
 
@@ -289,15 +278,15 @@ impl PlanContext {
             let mfc = self.create_manifest_file_context(
                 manifest_file,
                 partition_bound_predicate,
-                tx.clone(),
+                sender.clone(),
                 delete_file_idx.clone(),
                 None,
             );
 
-            filtered_mfcs.push(Ok(mfc));
+            contexts.push(Ok(mfc));
         }
 
-        Ok(filtered_mfcs)
+        Ok(())
     }
 
     fn create_manifest_file_context(
