@@ -314,7 +314,7 @@ impl Transaction {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::fs::File;
     use std::io::BufReader;
@@ -436,6 +436,17 @@ mod tests {
         let tx = Transaction::new(&table);
         let append = tx.fast_append().add_data_files(files);
         let updates = Arc::new(append)
+            .commit(&table)
+            .await
+            .unwrap()
+            .take_updates();
+        apply_updates_to_table(&table, &updates)
+    }
+
+    pub(crate) async fn merge_append_files(table: Table, files: Vec<DataFile>) -> Table {
+        let tx = Transaction::new(&table);
+        let action = tx.merge_append().add_data_files(files);
+        let updates = Arc::new(action)
             .commit(&table)
             .await
             .unwrap()

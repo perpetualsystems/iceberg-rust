@@ -378,6 +378,21 @@ impl PlanContext {
                     .snapshot_id()
                     .is_none_or(|id| filter_snapshot_ids.contains(&id))
         });
+        // ⚠️ Each snapshot's list repeats every manifest an earlier one added
+        // that it kept, so a manifest added inside the range turns up once per
+        // later snapshot in it as well. Its files must be read once.
+        //
+        // Keyed on the path alone, so each manifest is planned once, from the
+        // newest list in the range that holds it. A writer that re-adds a
+        // manifest it removed, under a second snapshot, is read once too --
+        // as Java's incremental reader does, and Iceberg discourages
+        // re-adding removed files.
+        //
+        // Every list is still walked rather than only `to_snapshot_id`'s: a
+        // merging append rewrites earlier manifests into one of its own, where
+        // their files are no longer `Added`, so only the list of the snapshot
+        // that added a file still holds it as added.
+        let mut seen_manifests = HashSet::new();
         let mut contexts = Vec::new();
         for snapshot in snapshots {
             let manifest_list = self
@@ -386,6 +401,9 @@ impl PlanContext {
                 .await?;
             for manifest_file in manifest_list.entries() {
                 if !snapshot_ids.contains(&manifest_file.added_snapshot_id) {
+                    continue;
+                }
+                if !seen_manifests.insert(manifest_file.manifest_path.clone()) {
                     continue;
                 }
                 if manifest_file.content == ManifestContentType::Deletes {
@@ -417,5 +435,230 @@ impl PlanContext {
             }
         }
         Ok(contexts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use futures::TryStreamExt;
+
+    use crate::spec::{Operation, Snapshot};
+    use crate::table::Table;
+    use crate::transaction::tests::{
+        append_files, apply_updates_to_table, make_data_file, make_v2_minimal_table,
+        merge_append_files,
+    };
+    use crate::transaction::{Transaction, TransactionAction};
+
+    fn head(table: &Table) -> i64 {
+        table.metadata().current_snapshot_id().unwrap()
+    }
+
+    /// `table` with snapshot `id` changed by `change`, for histories the
+    /// transaction actions do not write.
+    fn with_snapshot(table: &Table, id: i64, change: impl FnOnce(&mut Snapshot)) -> Table {
+        let mut metadata = table.metadata().clone();
+        let mut snapshot = (*metadata.snapshots[&id]).clone();
+        change(&mut snapshot);
+        metadata.snapshots.insert(id, Arc::new(snapshot));
+        table.clone().with_metadata(Arc::new(metadata))
+    }
+
+    async fn rewrite(table: Table, from: &str, to: &str) -> Table {
+        let action = Transaction::new(&table)
+            .rewrite_files()
+            .delete_files(vec![make_data_file(&table, from, 1)])
+            .add_files(vec![make_data_file(&table, to, 1)]);
+        let updates = Arc::new(action)
+            .commit(&table)
+            .await
+            .unwrap()
+            .take_updates();
+        apply_updates_to_table(&table, &updates)
+    }
+
+    /// The data files an incremental scan from `from` to `to` plans, sorted,
+    /// with any file planned twice listed twice.
+    async fn planned(table: &Table, from: i64, to: i64) -> Vec<String> {
+        let mut paths: Vec<String> = table
+            .scan()
+            .from_snapshot_id(from)
+            .to_snapshot_id(to)
+            .build()
+            .unwrap()
+            .plan_files()
+            .await
+            .unwrap()
+            .map_ok(|task| task.data_file_path().to_string())
+            .try_collect()
+            .await
+            .unwrap();
+        paths.sort();
+        paths
+    }
+
+    #[tokio::test]
+    async fn an_incremental_scan_plans_each_appended_file_once() {
+        let table = make_v2_minimal_table();
+        let table = append_files(table.clone(), vec![make_data_file(
+            &table,
+            "data/1.parquet",
+            1,
+        )])
+        .await;
+        let first = head(&table);
+        let table = append_files(table.clone(), vec![make_data_file(
+            &table,
+            "data/2.parquet",
+            1,
+        )])
+        .await;
+        let second = head(&table);
+        let table = append_files(table.clone(), vec![make_data_file(
+            &table,
+            "data/3.parquet",
+            1,
+        )])
+        .await;
+        let third = head(&table);
+
+        assert_eq!(planned(&table, first, third).await, vec![
+            "data/2.parquet",
+            "data/3.parquet"
+        ]);
+        assert_eq!(planned(&table, first, second).await, vec!["data/2.parquet"]);
+        assert_eq!(planned(&table, third, third).await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn an_incremental_scan_finds_files_a_merging_append_rewrote() {
+        let table = make_v2_minimal_table();
+        let updates = Arc::new(Transaction::new(&table).update_table_properties().set(
+            "commit.manifest.min-count-to-merge".to_string(),
+            "2".to_string(),
+        ))
+        .commit(&table)
+        .await
+        .unwrap()
+        .take_updates();
+        let table = apply_updates_to_table(&table, &updates);
+
+        let table = merge_append_files(table.clone(), vec![make_data_file(
+            &table,
+            "data/1.parquet",
+            1,
+        )])
+        .await;
+        let first = head(&table);
+        let table = merge_append_files(table.clone(), vec![make_data_file(
+            &table,
+            "data/2.parquet",
+            1,
+        )])
+        .await;
+        let table = merge_append_files(table.clone(), vec![make_data_file(
+            &table,
+            "data/3.parquet",
+            1,
+        )])
+        .await;
+        let third = head(&table);
+
+        // Precondition: the last append merged what came before into one
+        // manifest, so its own list no longer holds `2` as added.
+        let manifests = table
+            .manifest_list_reader(table.metadata().current_snapshot().unwrap())
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(manifests.entries().len(), 1);
+
+        assert_eq!(planned(&table, first, third).await, vec![
+            "data/2.parquet",
+            "data/3.parquet"
+        ]);
+    }
+
+    /// Files an append or an overwrite added are read, and a replace --
+    /// compaction -- is skipped, so `c` is not.
+    #[tokio::test]
+    async fn an_incremental_scan_reads_appends_and_overwrites_but_not_replaces() {
+        let table = make_v2_minimal_table();
+        let table = append_files(table.clone(), vec![make_data_file(
+            &table,
+            "data/seed.parquet",
+            1,
+        )])
+        .await;
+        let before = head(&table);
+        let table = append_files(table.clone(), vec![make_data_file(
+            &table,
+            "data/a.parquet",
+            1,
+        )])
+        .await;
+        // A replace of `a` by `b`, recorded as the overwrite it stands for:
+        // no action here writes a data-only overwrite.
+        let table = rewrite(table, "data/a.parquet", "data/b.parquet").await;
+        let table = with_snapshot(&table, head(&table), |snapshot| {
+            snapshot.summary.operation = Operation::Overwrite;
+        });
+        let table = rewrite(table, "data/b.parquet", "data/c.parquet").await;
+        assert_eq!(
+            table
+                .metadata()
+                .current_snapshot()
+                .unwrap()
+                .summary()
+                .operation,
+            Operation::Replace
+        );
+
+        assert_eq!(planned(&table, before, head(&table)).await, vec![
+            "data/a.parquet",
+            "data/b.parquet"
+        ]);
+    }
+
+    /// The schema id is optional on a snapshot, and a range loads the list of
+    /// every snapshot in it -- not only the end's, which a full scan reads.
+    #[tokio::test]
+    async fn an_incremental_scan_reads_across_a_snapshot_without_a_schema_id() {
+        let table = make_v2_minimal_table();
+        let table = append_files(table.clone(), vec![make_data_file(
+            &table,
+            "data/1.parquet",
+            1,
+        )])
+        .await;
+        let first = head(&table);
+        let table = append_files(table.clone(), vec![make_data_file(
+            &table,
+            "data/2.parquet",
+            1,
+        )])
+        .await;
+        let table = with_snapshot(&table, head(&table), |snapshot| snapshot.schema_id = None);
+        let table = append_files(table.clone(), vec![make_data_file(
+            &table,
+            "data/3.parquet",
+            1,
+        )])
+        .await;
+        assert!(
+            table
+                .metadata()
+                .current_snapshot()
+                .unwrap()
+                .schema_id()
+                .is_some()
+        );
+
+        assert_eq!(planned(&table, first, head(&table)).await, vec![
+            "data/2.parquet",
+            "data/3.parquet"
+        ]);
     }
 }
