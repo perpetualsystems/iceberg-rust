@@ -22,7 +22,7 @@ use futures::channel::mpsc::Sender;
 use futures::{SinkExt, TryFutureExt};
 
 use crate::delete_file_index::DeleteFileIndex;
-use crate::expr::{Bind, BoundPredicate, Predicate};
+use crate::expr::BoundPredicate;
 use crate::io::object_cache::ObjectCache;
 use crate::scan::{
     BoundPredicates, ExpressionEvaluatorCache, FileScanTask, ManifestEvaluatorCache,
@@ -198,7 +198,6 @@ pub(crate) struct PlanContext {
     pub table_metadata: TableMetadataRef,
     pub snapshot_schema: SchemaRef,
     pub case_sensitive: bool,
-    pub predicate: Option<Arc<Predicate>>,
     pub snapshot_bound_predicate: Option<Arc<BoundPredicate>>,
     pub object_cache: Arc<ObjectCache>,
     pub field_ids: Arc<Vec<i32>>,
@@ -224,38 +223,32 @@ impl PlanContext {
 
     /// Returns the partition filter for a manifest. See [`PartitionFilterCache::get`] for the
     /// always-true fallback when the manifest's spec cannot be resolved against the scan schema.
-    fn get_partition_filter(&self, manifest_file: &ManifestFile) -> Result<Arc<BoundPredicate>> {
-        let partition_spec_id = manifest_file.partition_spec_id;
-
-        let partition_filter = self.partition_filter_cache.get(
-            partition_spec_id,
+    fn get_partition_filter(
+        &self,
+        spec_id: i32,
+        snapshot_predicate: &BoundPredicate,
+    ) -> Result<Arc<BoundPredicate>> {
+        self.partition_filter_cache.get(
+            spec_id,
             &self.table_metadata,
             &self.snapshot_schema,
             self.case_sensitive,
-            self.predicate
-                .as_ref()
-                .ok_or(Error::new(
-                    ErrorKind::Unexpected,
-                    "Expected a predicate but none present",
-                ))?
-                .as_ref()
-                .bind(self.snapshot_schema.clone(), self.case_sensitive)?,
-        )?;
-
-        Ok(partition_filter)
+            snapshot_predicate,
+        )
     }
 
     pub(crate) fn append_manifest_file_contexts(
         &self,
-        contexts: &mut Vec<Result<ManifestFileContext>>,
+        contexts: &mut Vec<ManifestFileContext>,
         entries: &[ManifestFile],
         content: ManifestContentType,
         sender: &Sender<ManifestEntryContext>,
         delete_file_idx: &DeleteFileIndex,
     ) -> Result<()> {
         for manifest_file in entries.iter().filter(|m| m.content == content) {
-            let partition_bound_predicate = if self.predicate.is_some() {
-                let partition_bound_predicate = self.get_partition_filter(manifest_file)?;
+            let partition_bound_predicate = if let Some(filter) = &self.snapshot_bound_predicate {
+                let partition_bound_predicate =
+                    self.get_partition_filter(manifest_file.partition_spec_id, filter)?;
 
                 // evaluate the ManifestFile against the partition filter. Skip
                 // if it cannot contain any matching rows
@@ -283,7 +276,7 @@ impl PlanContext {
                 None,
             );
 
-            contexts.push(Ok(mfc));
+            contexts.push(mfc);
         }
 
         Ok(())
@@ -335,7 +328,7 @@ impl PlanContext {
         to_snapshot_id: i64,
         sender: Sender<ManifestEntryContext>,
         delete_file_index: DeleteFileIndex,
-    ) -> Result<Vec<Result<ManifestFileContext>>> {
+    ) -> Result<Vec<ManifestFileContext>> {
         let snapshots: Vec<SnapshotRef> =
             ancestors_between(&self.table_metadata, to_snapshot_id, from_snapshot_id)
                 .filter(|snapshot| {
@@ -394,8 +387,9 @@ impl PlanContext {
                         "Incremental scan does not support delete manifests",
                     ));
                 }
-                let partition_filter = if self.predicate.is_some() {
-                    let predicate = self.get_partition_filter(manifest_file)?;
+                let partition_filter = if let Some(filter) = &self.snapshot_bound_predicate {
+                    let predicate =
+                        self.get_partition_filter(manifest_file.partition_spec_id, filter)?;
                     if !self
                         .manifest_evaluator_cache
                         .get(manifest_file.partition_spec_id, predicate.clone())
@@ -407,13 +401,13 @@ impl PlanContext {
                 } else {
                     None
                 };
-                contexts.push(Ok(self.create_manifest_file_context(
+                contexts.push(self.create_manifest_file_context(
                     manifest_file,
                     partition_filter,
                     sender.clone(),
                     delete_file_index.clone(),
                     Some(filter_fn.clone()),
-                )));
+                ));
             }
         }
         Ok(contexts)

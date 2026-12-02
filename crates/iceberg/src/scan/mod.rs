@@ -426,7 +426,6 @@ impl<'a> TableScanBuilder<'a> {
             table_metadata: self.table.metadata_ref(),
             snapshot_schema: schema,
             case_sensitive: self.case_sensitive,
-            predicate: self.filter.map(Arc::new),
             snapshot_bound_predicate,
             object_cache: self.table.object_cache(),
             field_ids: Arc::new(field_ids),
@@ -612,7 +611,8 @@ impl TableScan {
                 end += range.len();
                 // A worker can start on this range. Leave later summaries and
                 // data manifests for the caller's next request.
-                if contexts.len() > delete_count || plan_context.predicate.is_none() {
+                if contexts.len() > delete_count || plan_context.snapshot_bound_predicate.is_none()
+                {
                     break;
                 }
             }
@@ -635,6 +635,7 @@ impl TableScan {
         // Concurrently load all [`Manifest`]s and stream their [`ManifestEntry`]s
         rt.io().spawn(async move {
             let result = futures::stream::iter(manifest_file_contexts)
+                .map(Ok)
                 .try_for_each_concurrent(concurrency_limit_manifest_files, |ctx| async move {
                     ctx.fetch_manifest_and_stream_manifest_entries().await
                 })
@@ -910,9 +911,10 @@ pub mod tests {
     use crate::scan::FileScanTask;
     use crate::spec::{
         DataContentType, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Literal,
-        MAIN_BRANCH, ManifestEntry, ManifestListWriter, ManifestStatus, ManifestWriterBuilder,
-        NestedField, Operation, PartitionSpec, PrimitiveType, Schema, Snapshot, Struct, StructType,
-        Summary, TableMetadata, TableMetadataBuilder, TableProperties, Type, UnboundPartitionSpec,
+        MAIN_BRANCH, ManifestEntry, ManifestFile, ManifestListWriter, ManifestStatus,
+        ManifestWriterBuilder, NestedField, Operation, PartitionSpec, PrimitiveType, Schema,
+        Snapshot, Struct, StructType, Summary, TableMetadata, TableMetadataBuilder,
+        TableProperties, Type, UnboundPartitionSpec,
     };
     use crate::table::Table;
     use crate::test_utils::test_runtime;
@@ -1689,6 +1691,11 @@ pub mod tests {
         }
 
         pub async fn setup_data_and_delete_manifests(&mut self, partitions: &[i64]) {
+            let manifests = self.write_data_and_delete_manifests(partitions).await;
+            self.write_manifest_list(manifests).await;
+        }
+
+        async fn write_data_and_delete_manifests(&self, partitions: &[i64]) -> Vec<ManifestFile> {
             assert!(!partitions.is_empty());
             let current_snapshot = self.table.metadata().current_snapshot().unwrap();
             let _parent_snapshot = current_snapshot
@@ -1769,7 +1776,11 @@ pub mod tests {
 
             // A one-manifest first page must find its deletes outside the page under backpressure.
             manifests.insert(1, delete_manifest);
+            manifests
+        }
 
+        async fn write_manifest_list(&self, manifests: Vec<ManifestFile>) {
+            let current_snapshot = self.table.metadata().current_snapshot().unwrap();
             let manifest_list_writer = self
                 .table
                 .file_io()
@@ -3469,13 +3480,20 @@ pub mod tests {
 
     #[tokio::test]
     async fn test_filtered_pages_skip_ranges_using_partition_summaries() {
-        let mut fixture = TableTestFixture::new();
-        fixture
-            .setup_data_and_delete_manifests(&[
+        let fixture = TableTestFixture::new();
+        let manifests = fixture
+            .write_data_and_delete_manifests(&[
                 200, 200, 100, 200, 200, 200, 100, 200, 200, 200, 200,
             ])
             .await;
         // The delete manifest occupies slot 1. Matching data is at slots 3 and 7.
+        // Slot 0 must be pruned without I/O. Slot 7 is needed only on resume.
+        fs::remove_file(&manifests[0].manifest_path).unwrap();
+        let later = manifests[7].manifest_path.clone();
+        let saved = fs::read(&later).unwrap();
+        fs::remove_file(&later).unwrap();
+        fixture.write_manifest_list(manifests).await;
+
         let scan = || {
             fixture
                 .table
@@ -3484,17 +3502,6 @@ pub mod tests {
                 .build()
                 .unwrap()
         };
-        // Make the later match unreadable until we have consumed the first
-        // range. A partially filled page must be ready to dispatch on its own.
-        let list = scan()
-            .plan_context
-            .unwrap()
-            .get_manifest_list()
-            .await
-            .unwrap();
-        let later = &list.entries()[7].manifest_path;
-        let saved = fs::read(later).unwrap();
-        fs::remove_file(later).unwrap();
         let two = 2.try_into().unwrap();
         let mut actual = Vec::new();
         let mut cursor = None;
@@ -3505,7 +3512,7 @@ pub mod tests {
             assert!(tasks.iter().all(|task| task.deletes().len() == 1));
             actual.extend(tasks);
             if cursor.is_none() {
-                fs::write(later, &saved).unwrap();
+                fs::write(&later, &saved).unwrap();
             }
             cursor = page.next_cursor;
             assert_eq!(cursor.unwrap().next_manifest, next_manifest);
@@ -3524,6 +3531,36 @@ pub mod tests {
         actual.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
         expected.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
         assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn test_filtered_page_defers_later_partition_spec_lookup() {
+        let fixture = TableTestFixture::new();
+        let mut manifests = fixture.write_data_and_delete_manifests(&[100; 2]).await;
+        // [matching data, deletes, unknown spec]. Looking ahead would fail page one.
+        manifests[2].partition_spec_id = 99;
+        fixture.write_manifest_list(manifests).await;
+
+        let scan = fixture
+            .table
+            .scan()
+            .with_filter(Reference::new("x").equal_to(Datum::long(100)))
+            .build()
+            .unwrap();
+        let two = 2.try_into().unwrap();
+        let first = scan.plan_files_page(None, two).await.unwrap();
+        assert_eq!(first.tasks.try_collect::<Vec<_>>().await.unwrap().len(), 10);
+        let cursor = first.next_cursor.unwrap();
+        assert_eq!(cursor.next_manifest, 2);
+
+        let Err(err) = scan.plan_files_page(Some(cursor), two).await else {
+            panic!("expected planning to fail on the unknown partition spec");
+        };
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+        assert!(
+            err.message()
+                .contains("Could not find partition spec for id 99")
+        );
     }
 
     #[tokio::test]
