@@ -23,7 +23,8 @@ mod context;
 use context::*;
 mod task;
 
-use std::sync::Arc;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::RecordBatch;
 use futures::channel::mpsc::{Sender, channel};
@@ -48,6 +49,33 @@ use crate::{Error, ErrorKind, Result};
 
 /// A stream of arrow [`RecordBatch`]es.
 pub type ArrowRecordBatchStream = BoxStream<'static, Result<RecordBatch>>;
+
+/// The next manifest-list entry for a paginated snapshot scan. Serialize this
+/// alongside the original scan configuration to resume in another process.
+/// Resume with the same library revision, as the cursor format may change between revisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileScanCursor {
+    table_uuid: uuid::Uuid,
+    snapshot_id: i64,
+    next_manifest: usize,
+}
+
+impl FileScanCursor {
+    /// Snapshot to pin with [`TableScanBuilder::snapshot_id`] when rebuilding the scan.
+    pub fn snapshot_id(&self) -> i64 {
+        self.snapshot_id
+    }
+}
+
+/// A range of snapshot manifests planned by [`TableScan::plan_files_page`].
+#[non_exhaustive]
+pub struct FileScanPage {
+    /// File tasks for this page. Concurrent reads may emit them in any order.
+    pub tasks: FileScanTaskStream,
+    /// Cursor for the following page, or `None` for the final page.
+    /// Checkpoint this only after draining `tasks` without error and persisting its output.
+    pub next_cursor: Option<FileScanCursor>,
+}
 
 /// Resolves a column name to its field ID, honouring the scan's case sensitivity.
 fn resolve_field_id(schema: &Schema, column_name: &str, case_sensitive: bool) -> Option<i32> {
@@ -405,6 +433,7 @@ impl<'a> TableScanBuilder<'a> {
             manifest_evaluator_cache: Arc::new(ManifestEvaluatorCache::new()),
             expression_evaluator_cache: Arc::new(ExpressionEvaluatorCache::new()),
             unified_partition_type,
+            paged_delete_index: Arc::new(OnceLock::new()),
             from_snapshot_id: self.from_snapshot_id,
             to_snapshot_id: self.to_snapshot_id,
         };
@@ -457,9 +486,60 @@ pub struct TableScan {
 impl TableScan {
     /// Returns a stream of [`FileScanTask`]s.
     pub async fn plan_files(&self) -> Result<FileScanTaskStream> {
+        Ok(self.plan_files_inner(None, None).await?.tasks)
+    }
+
+    /// Plan up to `max_manifests` consecutive entries in snapshot manifest-list order.
+    /// The limit counts entries before pruning, including delete manifests, so an
+    /// empty page may have a continuation. A manifest can contain many files.
+    /// Manifest read concurrency is controlled separately by the scan builder.
+    ///
+    /// Pass `None` to start. On resume, use the same table, snapshot, projection,
+    /// and filter. The cursor checks table and snapshot identity. Until the page
+    /// has completed successfully, retry from its input cursor.
+    ///
+    /// Each cold scan loads the full manifest list and considers applicable delete
+    /// manifests throughout the snapshot. A completed page lets later pages of
+    /// this scan reuse the delete index. Incremental scans are unsupported.
+    pub async fn plan_files_page(
+        &self,
+        cursor: Option<FileScanCursor>,
+        max_manifests: NonZeroUsize,
+    ) -> Result<FileScanPage> {
+        self.plan_files_inner(cursor, Some(max_manifests)).await
+    }
+
+    async fn plan_files_inner(
+        &self,
+        cursor: Option<FileScanCursor>,
+        max_manifests: Option<NonZeroUsize>,
+    ) -> Result<FileScanPage> {
         let Some(plan_context) = self.plan_context.as_ref() else {
-            return Ok(Box::pin(futures::stream::empty()));
+            if cursor.is_some() {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    "Scan cursor requires a snapshot",
+                ));
+            }
+            return Ok(FileScanPage {
+                tasks: futures::stream::empty().boxed(),
+                next_cursor: None,
+            });
         };
+        if max_manifests.is_some() && plan_context.to_snapshot_id.is_some() {
+            return Err(Error::new(
+                ErrorKind::FeatureUnsupported,
+                "Manifest pagination requires a snapshot scan",
+            ));
+        }
+        let snapshot_id = plan_context.snapshot.snapshot_id();
+        let table_uuid = plan_context.table_metadata.uuid();
+        if cursor.is_some_and(|c| c.snapshot_id != snapshot_id || c.table_uuid != table_uuid) {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                "Scan cursor belongs to a different table or snapshot",
+            ));
+        }
 
         let concurrency_limit_manifest_files = self.concurrency_limit_manifest_files;
         let concurrency_limit_manifest_entries = self.concurrency_limit_manifest_entries;
@@ -473,7 +553,15 @@ impl TableScan {
         // used to stream the results back to the caller
         let (file_scan_task_tx, file_scan_task_rx) = channel(concurrency_limit_manifest_entries);
 
-        let (delete_file_idx, delete_file_tx) = DeleteFileIndex::new(self.runtime.clone());
+        let cached_index = max_manifests.and_then(|_| plan_context.paged_delete_index.get());
+        let (delete_file_idx, delete_file_tx) = match cached_index {
+            Some(index) => (index.clone(), None),
+            None => {
+                let (index, tx) = DeleteFileIndex::new(self.runtime.clone());
+                (index, Some(tx))
+            }
+        };
+        let mut next_cursor = None;
         let manifest_file_contexts = if let Some(to_snapshot_id) = plan_context.to_snapshot_id {
             plan_context
                 .build_incremental_manifest_file_contexts(
@@ -485,14 +573,31 @@ impl TableScan {
                 .await?
         } else {
             let manifest_list = plan_context.get_manifest_list().await?;
-            plan_context
-                .build_manifest_file_contexts(
-                    manifest_list,
-                    manifest_entry_data_ctx_tx,
-                    delete_file_idx.clone(),
-                    manifest_entry_delete_ctx_tx,
-                )?
-                .collect()
+            let entries = manifest_list.entries();
+            let start = cursor.map_or(0, |c| c.next_manifest);
+            if cursor.is_some() && start >= entries.len() {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    "Scan cursor is outside the manifest list",
+                ));
+            }
+            let end = max_manifests.map_or(entries.len(), |limit| {
+                start.saturating_add(limit.get()).min(entries.len())
+            });
+            if end < entries.len() {
+                next_cursor = Some(FileScanCursor {
+                    table_uuid,
+                    snapshot_id,
+                    next_manifest: end,
+                });
+            }
+            plan_context.build_manifest_file_contexts(
+                &entries[start..end],
+                if cached_index.is_none() { entries } else { &[] },
+                manifest_entry_data_ctx_tx,
+                delete_file_idx.clone(),
+                manifest_entry_delete_ctx_tx,
+            )?
         };
 
         let mut channel_for_manifest_error = file_scan_task_tx.clone();
@@ -515,7 +620,7 @@ impl TableScan {
         });
 
         // Process the delete file [`ManifestEntry`] stream in parallel
-        {
+        if let Some(delete_file_tx) = delete_file_tx {
             let rt = rt.clone();
             let rt_inner = rt.clone();
             rt.cpu().spawn(async move {
@@ -581,7 +686,27 @@ impl TableScan {
             });
         }
 
-        Ok(file_scan_task_rx.boxed())
+        let tasks = if next_cursor.is_some() && cached_index.is_none() {
+            // Publish only on clean EOF: an incomplete stream could have built
+            // a partial delete index after a manifest read or evaluation error.
+            let cache = plan_context.paged_delete_index.clone();
+            futures::stream::try_unfold(
+                (file_scan_task_rx, cache, delete_file_idx),
+                |(mut rx, cache, index)| async move {
+                    match rx.next().await.transpose()? {
+                        Some(task) => Ok(Some((task, (rx, cache, index)))),
+                        None => {
+                            let _ = cache.set(index);
+                            Ok(None)
+                        }
+                    }
+                },
+            )
+            .boxed()
+        } else {
+            file_scan_task_rx.boxed()
+        };
+        Ok(FileScanPage { tasks, next_cursor })
     }
 
     /// Returns an [`ArrowRecordBatchStream`].
@@ -1537,7 +1662,8 @@ pub mod tests {
             manifest_list_write.close().await.unwrap();
         }
 
-        pub async fn setup_deadlock_manifests(&mut self) {
+        pub async fn setup_data_and_delete_manifests(&mut self, data_manifest_count: usize) {
+            assert!(data_manifest_count > 0);
             let current_snapshot = self.table.metadata().current_snapshot().unwrap();
             let _parent_snapshot = current_snapshot
                 .parent_snapshot(self.table.metadata())
@@ -1545,41 +1671,45 @@ pub mod tests {
             let current_schema = current_snapshot.schema(self.table.metadata()).unwrap();
             let current_partition_spec = self.table.metadata().default_partition_spec();
 
-            // 1. Write DATA manifest with MULTIPLE entries to fill buffer
-            let mut writer = ManifestWriterBuilder::new(
-                self.next_manifest_file(),
-                Some(current_snapshot.snapshot_id()),
-                current_schema.clone(),
-                current_partition_spec.as_ref().clone(),
-            )
-            .build_v2_data();
+            // Multiple entries per manifest exercise backpressure at concurrency one.
+            let mut manifests = Vec::new();
+            for manifest in 0..data_manifest_count {
+                let mut writer = ManifestWriterBuilder::new(
+                    self.next_manifest_file(),
+                    Some(current_snapshot.snapshot_id()),
+                    current_schema.clone(),
+                    current_partition_spec.as_ref().clone(),
+                )
+                .build_v2_data();
 
-            // Add 10 data entries
-            for i in 0..10 {
-                writer
-                    .add_entry(
-                        ManifestEntry::builder()
-                            .status(ManifestStatus::Added)
-                            .data_file(
-                                DataFileBuilder::default()
-                                    .partition_spec_id(0)
-                                    .content(DataContentType::Data)
-                                    .file_path(format!("{}/{}.parquet", &self.table_location, i))
-                                    .file_format(DataFileFormat::Parquet)
-                                    .file_size_in_bytes(100)
-                                    .record_count(1)
-                                    .partition(Struct::from_iter([Some(Literal::long(100))]))
-                                    .key_metadata(None)
-                                    .build()
-                                    .unwrap(),
-                            )
-                            .build(),
-                    )
-                    .unwrap();
+                for i in manifest * 10..(manifest + 1) * 10 {
+                    writer
+                        .add_entry(
+                            ManifestEntry::builder()
+                                .status(ManifestStatus::Added)
+                                .data_file(
+                                    DataFileBuilder::default()
+                                        .partition_spec_id(0)
+                                        .content(DataContentType::Data)
+                                        .file_path(format!(
+                                            "{}/{}.parquet",
+                                            &self.table_location, i
+                                        ))
+                                        .file_format(DataFileFormat::Parquet)
+                                        .file_size_in_bytes(100)
+                                        .record_count(1)
+                                        .partition(Struct::from_iter([Some(Literal::long(100))]))
+                                        .key_metadata(None)
+                                        .build()
+                                        .unwrap(),
+                                )
+                                .build(),
+                        )
+                        .unwrap();
+                }
+                manifests.push(writer.write_manifest_file().await.unwrap());
             }
-            let data_manifest = writer.write_manifest_file().await.unwrap();
 
-            // 2. Write DELETE manifest
             let mut writer = ManifestWriterBuilder::new(
                 self.next_manifest_file(),
                 Some(current_snapshot.snapshot_id()),
@@ -1609,8 +1739,9 @@ pub mod tests {
                 .unwrap();
             let delete_manifest = writer.write_manifest_file().await.unwrap();
 
-            // Write to manifest list - DATA FIRST then DELETE
-            // This order is crucial for reproduction
+            // A one-manifest first page must find its deletes outside the page under backpressure.
+            manifests.insert(1, delete_manifest);
+
             let manifest_list_writer = self
                 .table
                 .file_io()
@@ -1626,7 +1757,7 @@ pub mod tests {
                 current_snapshot.sequence_number(),
             );
             manifest_list_write
-                .add_manifests(vec![data_manifest, delete_manifest].into_iter())
+                .add_manifests(manifests.into_iter())
                 .unwrap();
             manifest_list_write.close().await.unwrap();
         }
@@ -3236,9 +3367,208 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn test_plan_files_page_resume() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_data_and_delete_manifests(3).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let scan = fixture
+                .table
+                .scan()
+                .with_concurrency_limit(1)
+                .build()
+                .unwrap();
+            // The list is [data 0, deletes, data 1, data 2]. Even the first page
+            // must attach position deletes from outside its own range.
+            let one = 1.try_into().unwrap();
+            let first = scan.plan_files_page(None, one).await.unwrap();
+            let actual: Vec<FileScanTask> = first.tasks.try_collect().await.unwrap();
+            assert_eq!(actual.len(), 10);
+            assert!(actual.iter().all(|task| task.deletes().len() == 1));
+            let cursor = first.next_cursor.unwrap();
+            assert_eq!(cursor.next_manifest, 1);
+
+            // A delete-only page has no tasks, but advances in original list order.
+            let empty = scan.plan_files_page(Some(cursor), one).await.unwrap();
+            assert!(
+                empty
+                    .tasks
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let cursor = empty.next_cursor.unwrap();
+            assert_eq!(cursor.next_manifest, 2);
+
+            let mut expected: Vec<FileScanTask> = scan
+                .plan_files()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+
+            expected.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
+
+            // A fresh scan resumes from the serialized cursor. Retry the page with
+            // a different limit, covering both remaining data manifests each time.
+            let token = serde_json::to_string(&cursor).unwrap();
+            for size in [2, usize::MAX] {
+                let resumed = fixture
+                    .table
+                    .scan()
+                    .snapshot_id(cursor.snapshot_id())
+                    .build()
+                    .unwrap();
+                let page = resumed
+                    .plan_files_page(
+                        Some(serde_json::from_str(&token).unwrap()),
+                        size.try_into().unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(page.next_cursor.is_none());
+                let mut remaining = page.tasks.try_collect::<Vec<_>>().await.unwrap();
+                assert_eq!(remaining.len(), 20);
+                remaining.extend(actual.iter().cloned());
+                remaining.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
+                assert_eq!(remaining, expected);
+            }
+        })
+        .await
+        .expect("paged scan timed out");
+    }
+
+    #[tokio::test]
+    async fn test_plan_files_page_reads_only_selected_data_and_retries_errors() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_data_and_delete_manifests(2).await;
+        // Bypass the object cache so that a missing manifest always fails its read.
+        let table = Table::builder()
+            .metadata(fixture.table.metadata_ref())
+            .metadata_location(fixture.table.metadata_location().unwrap())
+            .identifier(fixture.table.identifier().clone())
+            .file_io(fixture.table.file_io().clone())
+            .runtime(test_runtime())
+            .disable_cache()
+            .build()
+            .unwrap();
+        let scan = table.scan().build().unwrap();
+        let list = scan
+            .plan_context
+            .as_ref()
+            .unwrap()
+            .get_manifest_list()
+            .await
+            .unwrap();
+        let delete_path = &list.entries()[1].manifest_path;
+        let later_data_path = &list.entries()[2].manifest_path;
+        let delete_bytes = fs::read(delete_path).unwrap();
+        let data_bytes = fs::read(later_data_path).unwrap();
+        fs::remove_file(later_data_path).unwrap();
+        fs::remove_file(delete_path).unwrap();
+
+        let two = 2.try_into().unwrap();
+        let failed = scan.plan_files_page(None, two).await.unwrap();
+        assert!(failed.tasks.try_collect::<Vec<_>>().await.is_err());
+        fs::write(delete_path, delete_bytes).unwrap();
+        let retry = scan.plan_files_page(None, two).await.unwrap();
+        let tasks = retry.tasks.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(tasks.len(), 10);
+        assert!(tasks.iter().all(|task| task.deletes().len() == 1));
+
+        fs::write(later_data_path, data_bytes).unwrap();
+        let cold = table.scan().build().unwrap();
+        let baseline = cold.plan_files_page(retry.next_cursor, two).await.unwrap();
+        let mut expected = baseline.tasks.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(expected.len(), 10);
+        assert!(expected.iter().all(|task| task.deletes().len() == 1));
+        expected.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
+
+        // With the index cached, the next page can use the same deletes even
+        // though their manifest is no longer available.
+        fs::remove_file(delete_path).unwrap();
+        let last = scan.plan_files_page(retry.next_cursor, two).await.unwrap();
+        assert!(last.next_cursor.is_none());
+        let mut tasks = last.tasks.try_collect::<Vec<_>>().await.unwrap();
+        tasks.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
+        assert_eq!(tasks, expected);
+    }
+
+    #[tokio::test]
+    async fn test_plan_files_page_validates_snapshot() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_data_and_delete_manifests(1).await;
+        let scan = fixture.table.scan().build().unwrap();
+        let one = 1.try_into().unwrap();
+        let cursor = scan
+            .plan_files_page(None, one)
+            .await
+            .unwrap()
+            .next_cursor
+            .unwrap();
+        for invalid in [
+            super::FileScanCursor {
+                snapshot_id: cursor.snapshot_id + 1,
+                ..cursor
+            },
+            super::FileScanCursor {
+                table_uuid: Uuid::nil(),
+                ..cursor
+            },
+            super::FileScanCursor {
+                next_manifest: 2,
+                ..cursor
+            },
+            super::FileScanCursor {
+                next_manifest: usize::MAX,
+                ..cursor
+            },
+        ] {
+            assert_eq!(
+                scan.plan_files_page(Some(invalid), one)
+                    .await
+                    .err()
+                    .unwrap()
+                    .kind(),
+                ErrorKind::DataInvalid
+            );
+        }
+
+        let incremental = fixture
+            .table
+            .scan()
+            .to_snapshot_id(cursor.snapshot_id())
+            .build()
+            .unwrap();
+        assert_eq!(
+            incremental
+                .plan_files_page(None, one)
+                .await
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::FeatureUnsupported
+        );
+        let empty = TableTestFixture::new_empty().table.scan().build().unwrap();
+        assert_eq!(
+            empty
+                .plan_files_page(Some(cursor), one)
+                .await
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::DataInvalid
+        );
+        let page = empty.plan_files_page(None, one).await.unwrap();
+        assert!(page.next_cursor.is_none());
+        assert!(page.tasks.try_collect::<Vec<_>>().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn test_scan_deadlock() {
         let mut fixture = TableTestFixture::new();
-        fixture.setup_deadlock_manifests().await;
+        fixture.setup_data_and_delete_manifests(1).await;
 
         // Create table scan with concurrency limit 1
         // This sets channel size to 1.
@@ -3253,9 +3583,7 @@ pub mod tests {
             .build()
             .unwrap();
 
-        // This should timeout/hang if deadlock exists
-        // We can use tokio::time::timeout
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let tasks = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             table_scan
                 .plan_files()
                 .await
@@ -3263,10 +3591,10 @@ pub mod tests {
                 .try_collect::<Vec<_>>()
                 .await
         })
-        .await;
-
-        // Assert it finished (didn't timeout)
-        assert!(result.is_ok(), "Scan timed out - deadlock detected");
+        .await
+        .expect("scan timed out")
+        .expect("scan failed");
+        assert_eq!(tasks.len(), 10);
     }
 
     #[tokio::test]

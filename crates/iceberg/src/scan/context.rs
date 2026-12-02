@@ -16,7 +16,7 @@
 // under the License.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use futures::channel::mpsc::Sender;
 use futures::{SinkExt, TryFutureExt};
@@ -209,6 +209,7 @@ pub(crate) struct PlanContext {
     pub expression_evaluator_cache: Arc<ExpressionEvaluatorCache>,
 
     pub unified_partition_type: Option<Arc<StructType>>,
+    pub paged_delete_index: Arc<OnceLock<DeleteFileIndex>>,
     pub from_snapshot_id: Option<i64>,
     pub to_snapshot_id: Option<i64>,
 }
@@ -246,32 +247,24 @@ impl PlanContext {
 
     pub(crate) fn build_manifest_file_contexts(
         &self,
-        manifest_list: Arc<ManifestList>,
+        data_range: &[ManifestFile],
+        delete_candidates: &[ManifestFile],
         tx_data: Sender<ManifestEntryContext>,
         delete_file_idx: DeleteFileIndex,
         delete_file_tx: Sender<ManifestEntryContext>,
-    ) -> Result<Box<impl Iterator<Item = Result<ManifestFileContext>> + 'static>> {
-        let mut manifest_files = manifest_list.entries().iter().collect::<Vec<_>>();
-        // Sort manifest files to process delete manifests first.
-        // This avoids a deadlock where the producer blocks on sending data manifest entries
-        // (because the data channel is full) while the delete manifest consumer is waiting
-        // for delete manifest entries (which haven't been produced yet).
-        // By processing delete manifests first, we ensure the delete consumer can finish,
-        // which then allows the data consumer to start draining the data channel.
-        manifest_files.sort_by_key(|m| match m.content {
-            ManifestContentType::Deletes => 0,
-            ManifestContentType::Data => 1,
-        });
-
-        // TODO: Ideally we could ditch this intermediate Vec as we return an iterator.
+    ) -> Result<Vec<Result<ManifestFileContext>>> {
+        // Schedule deletes first so blocked data entries cannot prevent the
+        // delete index from completing. Deletes can apply across page boundaries.
+        let deletes = delete_candidates
+            .iter()
+            .filter(|m| m.content == ManifestContentType::Deletes)
+            .map(|m| (m, &delete_file_tx));
+        let data = data_range
+            .iter()
+            .filter(|m| m.content == ManifestContentType::Data)
+            .map(|m| (m, &tx_data));
         let mut filtered_mfcs = vec![];
-        for manifest_file in manifest_files {
-            let tx = if manifest_file.content == ManifestContentType::Deletes {
-                delete_file_tx.clone()
-            } else {
-                tx_data.clone()
-            };
-
+        for (manifest_file, tx) in deletes.chain(data) {
             let partition_bound_predicate = if self.predicate.is_some() {
                 let partition_bound_predicate = self.get_partition_filter(manifest_file)?;
 
@@ -296,7 +289,7 @@ impl PlanContext {
             let mfc = self.create_manifest_file_context(
                 manifest_file,
                 partition_bound_predicate,
-                tx,
+                tx.clone(),
                 delete_file_idx.clone(),
                 None,
             );
@@ -304,7 +297,7 @@ impl PlanContext {
             filtered_mfcs.push(Ok(mfc));
         }
 
-        Ok(Box::new(filtered_mfcs.into_iter()))
+        Ok(filtered_mfcs)
     }
 
     fn create_manifest_file_context(
