@@ -52,6 +52,7 @@ pub type ArrowRecordBatchStream = BoxStream<'static, Result<RecordBatch>>;
 
 /// The next manifest-list entry for a paginated snapshot scan. Serialize this
 /// alongside the original scan configuration to resume in another process.
+/// Resume with the same library revision, as the cursor format may change between revisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileScanCursor {
     table_uuid: uuid::Uuid,
@@ -67,6 +68,7 @@ impl FileScanCursor {
 }
 
 /// A range of snapshot manifests planned by [`TableScan::plan_files_page`].
+#[non_exhaustive]
 pub struct FileScanPage {
     /// File tasks for this page. Concurrent reads may emit them in any order.
     pub tasks: FileScanTaskStream,
@@ -1661,6 +1663,7 @@ pub mod tests {
         }
 
         pub async fn setup_data_and_delete_manifests(&mut self, data_manifest_count: usize) {
+            assert!(data_manifest_count > 0);
             let current_snapshot = self.table.metadata().current_snapshot().unwrap();
             let _parent_snapshot = current_snapshot
                 .parent_snapshot(self.table.metadata())
@@ -1736,6 +1739,7 @@ pub mod tests {
                 .unwrap();
             let delete_manifest = writer.write_manifest_file().await.unwrap();
 
+            // A one-manifest first page must find its deletes outside the page under backpressure.
             manifests.insert(1, delete_manifest);
 
             let manifest_list_writer = self
@@ -3366,69 +3370,73 @@ pub mod tests {
     async fn test_plan_files_page_resume() {
         let mut fixture = TableTestFixture::new();
         fixture.setup_data_and_delete_manifests(3).await;
-        let scan = fixture
-            .table
-            .scan()
-            .with_concurrency_limit(2)
-            .build()
-            .unwrap();
-        let mut expected: Vec<FileScanTask> = scan
-            .plan_files()
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-
-        expected.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
-
-        // The list is [data 0, deletes, data 1, data 2]. Even the first page
-        // must attach position deletes from outside its own range.
-        let one = 1.try_into().unwrap();
-        let first = scan.plan_files_page(None, one).await.unwrap();
-        let actual: Vec<FileScanTask> = first.tasks.try_collect().await.unwrap();
-        assert_eq!(actual.len(), 10);
-        assert!(actual.iter().all(|task| task.deletes().len() == 1));
-        let cursor = first.next_cursor.unwrap();
-        assert_eq!(cursor.next_manifest, 1);
-
-        // A delete-only page has no tasks, but advances in original list order.
-        let empty = scan.plan_files_page(Some(cursor), one).await.unwrap();
-        assert!(
-            empty
-                .tasks
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        let cursor = empty.next_cursor.unwrap();
-        assert_eq!(cursor.next_manifest, 2);
-
-        // A fresh scan resumes from the serialized cursor. Retry the page with
-        // a different limit, covering both remaining data manifests each time.
-        let token = serde_json::to_string(&cursor).unwrap();
-        for size in [2, usize::MAX] {
-            let resumed = fixture
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let scan = fixture
                 .table
                 .scan()
-                .snapshot_id(cursor.snapshot_id())
+                .with_concurrency_limit(1)
                 .build()
                 .unwrap();
-            let page = resumed
-                .plan_files_page(
-                    Some(serde_json::from_str(&token).unwrap()),
-                    size.try_into().unwrap(),
-                )
+            // The list is [data 0, deletes, data 1, data 2]. Even the first page
+            // must attach position deletes from outside its own range.
+            let one = 1.try_into().unwrap();
+            let first = scan.plan_files_page(None, one).await.unwrap();
+            let actual: Vec<FileScanTask> = first.tasks.try_collect().await.unwrap();
+            assert_eq!(actual.len(), 10);
+            assert!(actual.iter().all(|task| task.deletes().len() == 1));
+            let cursor = first.next_cursor.unwrap();
+            assert_eq!(cursor.next_manifest, 1);
+
+            // A delete-only page has no tasks, but advances in original list order.
+            let empty = scan.plan_files_page(Some(cursor), one).await.unwrap();
+            assert!(
+                empty
+                    .tasks
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let cursor = empty.next_cursor.unwrap();
+            assert_eq!(cursor.next_manifest, 2);
+
+            let mut expected: Vec<FileScanTask> = scan
+                .plan_files()
+                .await
+                .unwrap()
+                .try_collect()
                 .await
                 .unwrap();
-            assert!(page.next_cursor.is_none());
-            let mut remaining = page.tasks.try_collect::<Vec<_>>().await.unwrap();
-            assert_eq!(remaining.len(), 20);
-            remaining.extend(actual.iter().cloned());
-            remaining.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
-            assert_eq!(remaining, expected);
-        }
+
+            expected.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
+
+            // A fresh scan resumes from the serialized cursor. Retry the page with
+            // a different limit, covering both remaining data manifests each time.
+            let token = serde_json::to_string(&cursor).unwrap();
+            for size in [2, usize::MAX] {
+                let resumed = fixture
+                    .table
+                    .scan()
+                    .snapshot_id(cursor.snapshot_id())
+                    .build()
+                    .unwrap();
+                let page = resumed
+                    .plan_files_page(
+                        Some(serde_json::from_str(&token).unwrap()),
+                        size.try_into().unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(page.next_cursor.is_none());
+                let mut remaining = page.tasks.try_collect::<Vec<_>>().await.unwrap();
+                assert_eq!(remaining.len(), 20);
+                remaining.extend(actual.iter().cloned());
+                remaining.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
+                assert_eq!(remaining, expected);
+            }
+        })
+        .await
+        .expect("paged scan timed out");
     }
 
     #[tokio::test]
@@ -3469,15 +3477,22 @@ pub mod tests {
         assert_eq!(tasks.len(), 10);
         assert!(tasks.iter().all(|task| task.deletes().len() == 1));
 
+        fs::write(later_data_path, data_bytes).unwrap();
+        let cold = table.scan().build().unwrap();
+        let baseline = cold.plan_files_page(retry.next_cursor, two).await.unwrap();
+        let mut expected = baseline.tasks.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(expected.len(), 10);
+        assert!(expected.iter().all(|task| task.deletes().len() == 1));
+        expected.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
+
         // With the index cached, the next page can use the same deletes even
         // though their manifest is no longer available.
         fs::remove_file(delete_path).unwrap();
-        fs::write(later_data_path, data_bytes).unwrap();
         let last = scan.plan_files_page(retry.next_cursor, two).await.unwrap();
         assert!(last.next_cursor.is_none());
-        let tasks = last.tasks.try_collect::<Vec<_>>().await.unwrap();
-        assert_eq!(tasks.len(), 10);
-        assert!(tasks.iter().all(|task| task.deletes().len() == 1));
+        let mut tasks = last.tasks.try_collect::<Vec<_>>().await.unwrap();
+        tasks.sort_by(|a, b| a.data_file_path().cmp(b.data_file_path()));
+        assert_eq!(tasks, expected);
     }
 
     #[tokio::test]
@@ -3499,6 +3514,10 @@ pub mod tests {
             },
             super::FileScanCursor {
                 table_uuid: Uuid::nil(),
+                ..cursor
+            },
+            super::FileScanCursor {
+                next_manifest: 2,
                 ..cursor
             },
             super::FileScanCursor {
@@ -3532,7 +3551,15 @@ pub mod tests {
             ErrorKind::FeatureUnsupported
         );
         let empty = TableTestFixture::new_empty().table.scan().build().unwrap();
-        assert!(empty.plan_files_page(Some(cursor), one).await.is_err());
+        assert_eq!(
+            empty
+                .plan_files_page(Some(cursor), one)
+                .await
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::DataInvalid
+        );
         let page = empty.plan_files_page(None, one).await.unwrap();
         assert!(page.next_cursor.is_none());
         assert!(page.tasks.try_collect::<Vec<_>>().await.unwrap().is_empty());
@@ -3556,9 +3583,7 @@ pub mod tests {
             .build()
             .unwrap();
 
-        // This should timeout/hang if deadlock exists
-        // We can use tokio::time::timeout
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let tasks = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             table_scan
                 .plan_files()
                 .await
@@ -3566,10 +3591,10 @@ pub mod tests {
                 .try_collect::<Vec<_>>()
                 .await
         })
-        .await;
-
-        // Assert it finished (didn't timeout)
-        assert!(result.is_ok(), "Scan timed out - deadlock detected");
+        .await
+        .expect("scan timed out")
+        .expect("scan failed");
+        assert_eq!(tasks.len(), 10);
     }
 
     #[tokio::test]
