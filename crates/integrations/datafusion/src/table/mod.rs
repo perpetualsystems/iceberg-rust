@@ -342,7 +342,7 @@ impl TableProvider for IcebergStaticTableProvider {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -374,7 +374,8 @@ mod tests {
         static_table.into_table()
     }
 
-    async fn get_test_catalog_and_table() -> (Arc<dyn Catalog>, NamespaceIdent, String, TempDir) {
+    pub(crate) async fn get_test_catalog_and_table()
+    -> (Arc<dyn Catalog>, NamespaceIdent, String, TempDir) {
         let temp_dir = TempDir::new().unwrap();
         let warehouse_path = temp_dir.path().to_str().unwrap().to_string();
 
