@@ -42,17 +42,16 @@ use crate::metadata_columns::{
     RESERVED_FIELD_ID_PARTITION, get_metadata_field_id, is_metadata_column_name,
 };
 use crate::runtime::Runtime;
-use crate::spec::{
-    DataContentType, ManifestContentType, Schema, SchemaRef, SnapshotRef, StructType,
-};
+use crate::spec::{DataContentType, Schema, SchemaId, SchemaRef, SnapshotRef, StructType};
 use crate::table::Table;
 use crate::util::available_parallelism;
+use crate::util::snapshot::ancestors_of;
 use crate::{Error, ErrorKind, Result};
 
 /// A stream of arrow [`RecordBatch`]es.
 pub type ArrowRecordBatchStream = BoxStream<'static, Result<RecordBatch>>;
 
-/// The next manifest-list entry for a paginated snapshot scan. Serialize this
+/// The next manifest for a paginated snapshot or incremental scan. Serialize this
 /// alongside the original scan configuration to resume in another process.
 /// Resume with the same library revision, as the cursor format may change between revisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -60,16 +59,40 @@ pub struct FileScanCursor {
     table_uuid: uuid::Uuid,
     snapshot_id: i64,
     next_manifest: usize,
+    #[serde(default)]
+    incremental: Option<IncrementalStart>,
+    // Older snapshots can omit their schema ID and bind to the current table schema.
+    #[serde(default)]
+    fallback_schema_id: Option<SchemaId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum IncrementalStart {
+    After(i64),
+    // Pin the oldest reachable ancestor when the caller omits the lower bound.
+    // Snapshot expiration can otherwise change the range during a cold resume.
+    FromOldest(i64),
+}
+
+impl IncrementalStart {
+    fn exclusive_bound(self) -> Option<i64> {
+        match self {
+            Self::After(id) => Some(id),
+            Self::FromOldest(_) => None,
+        }
+    }
 }
 
 impl FileScanCursor {
-    /// Snapshot to pin with [`TableScanBuilder::snapshot_id`] when rebuilding the scan.
+    /// Snapshot to pin with [`TableScanBuilder::snapshot_id`] for snapshot scans
+    /// or [`TableScanBuilder::to_snapshot_id`] for incremental scans. Preserve
+    /// the original exclusive lower bound when rebuilding an incremental scan.
     pub fn snapshot_id(&self) -> i64 {
         self.snapshot_id
     }
 }
 
-/// A range of snapshot manifests planned by [`TableScan::plan_files_page`].
+/// A page of file tasks planned by [`TableScan::plan_files_page`].
 #[non_exhaustive]
 pub struct FileScanPage {
     /// File tasks for this page. Concurrent reads may emit them in any order.
@@ -321,7 +344,7 @@ impl<'a> TableScanBuilder<'a> {
 
     /// Build the table scan.
     pub fn build(self) -> Result<TableScan> {
-        if self.from_snapshot_id.is_some() || self.to_snapshot_id.is_some() {
+        let incremental = if self.from_snapshot_id.is_some() || self.to_snapshot_id.is_some() {
             let Some(to_snapshot_id) = self.to_snapshot_id else {
                 return Err(Error::new(
                     ErrorKind::DataInvalid,
@@ -334,26 +357,16 @@ impl<'a> TableScanBuilder<'a> {
                     "snapshot_id cannot be combined with incremental scan bounds",
                 ));
             }
-            let metadata = self.table.metadata();
+            let metadata = self.table.metadata_ref();
             if metadata.snapshot_by_id(to_snapshot_id).is_none() {
                 return Err(Error::new(
                     ErrorKind::DataInvalid,
                     format!("to_snapshot_id {to_snapshot_id} not found in table metadata"),
                 ));
             }
-            if let Some(from_snapshot_id) = self.from_snapshot_id {
-                let mut cursor = metadata.snapshot_by_id(to_snapshot_id).cloned();
-                let mut found = false;
-                while let Some(snapshot) = cursor {
-                    if snapshot.snapshot_id() == from_snapshot_id {
-                        found = true;
-                        break;
-                    }
-                    cursor = snapshot
-                        .parent_snapshot_id()
-                        .and_then(|id| metadata.snapshot_by_id(id).cloned());
-                }
-                if !found {
+            let mut ancestors = ancestors_of(&metadata, to_snapshot_id);
+            let start = if let Some(from_snapshot_id) = self.from_snapshot_id {
+                if !ancestors.any(|snapshot| snapshot.snapshot_id() == from_snapshot_id) {
                     return Err(Error::new(
                         ErrorKind::DataInvalid,
                         format!(
@@ -361,8 +374,19 @@ impl<'a> TableScanBuilder<'a> {
                         ),
                     ));
                 }
-            }
-        }
+                IncrementalStart::After(from_snapshot_id)
+            } else {
+                IncrementalStart::FromOldest(
+                    ancestors.last().map_or(to_snapshot_id, |s| s.snapshot_id()),
+                )
+            };
+            Some(IncrementalScan {
+                start,
+                manifests: Default::default(),
+            })
+        } else {
+            None
+        };
         let snapshot = if let Some(snapshot_id) = self.snapshot_id {
             self.table
                 .metadata()
@@ -435,8 +459,7 @@ impl<'a> TableScanBuilder<'a> {
             expression_evaluator_cache: Arc::new(ExpressionEvaluatorCache::new()),
             unified_partition_type,
             paged_delete_index: Arc::new(OnceLock::new()),
-            from_snapshot_id: self.from_snapshot_id,
-            to_snapshot_id: self.to_snapshot_id,
+            incremental,
         };
 
         Ok(TableScan {
@@ -490,20 +513,33 @@ impl TableScan {
         Ok(self.plan_files_inner(None, None).await?.tasks)
     }
 
-    /// Plan a range of up to `max_manifests` consecutive manifest-list entries.
+    /// Plan up to `max_manifests` consecutive manifest-list entries for a snapshot
+    /// or distinct data manifests for an incremental scan.
     /// For filtered scans, skip ranges with no candidate data manifests using
     /// the manifest-list partition summaries. Return the first candidate range
     /// even if fewer than `max_manifests` data manifests qualify. File-level
     /// pruning can still produce an empty page with a continuation.
     /// Manifest read concurrency is controlled separately by the scan builder.
     ///
-    /// Pass `None` to start. On resume, use the same table, snapshot, projection,
-    /// and filter. The cursor checks table and snapshot identity. Until the page
-    /// has completed successfully, retry from its input cursor.
+    /// Pass `None` to start. Resume with the same table, snapshot or snapshot
+    /// range, projection, and filter. An incremental scan excludes its lower bound
+    /// and includes its upper bound, even if a newer snapshot is committed between
+    /// pages. If the snapshot omits its schema ID, resume requires the same current
+    /// table schema used to plan the first page.
     ///
-    /// Each cold scan loads the full manifest list and considers applicable delete
-    /// manifests throughout the snapshot. A completed page lets later pages of
-    /// this scan reuse the delete index. Incremental scans are unsupported.
+    /// After a transient read failure, retry the page from its input cursor.
+    /// If snapshot expiration removes part of the pinned range from refreshed
+    /// table metadata, rebuilding or resuming the scan returns [`ErrorKind::DataInvalid`].
+    /// To continue that range, use table metadata that still contains its history
+    /// and ensure its manifest lists and manifests are still readable.
+    ///
+    /// Snapshot scans consider applicable delete manifests throughout the snapshot.
+    /// After a successful page, the same scan can reuse its delete index.
+    /// An incremental scan walks one manifest list per append or overwrite snapshot
+    /// in the range to build a deduplicated list of data manifests. Reuse the scan
+    /// across pages to avoid repeating that walk. A new scan rebuilds the list on
+    /// resume. Reusing the table can serve manifest lists from its object cache.
+    /// With a cold or disabled cache, each rebuild reads all those lists from storage.
     pub async fn plan_files_page(
         &self,
         cursor: Option<FileScanCursor>,
@@ -529,112 +565,83 @@ impl TableScan {
                 next_cursor: None,
             });
         };
-        if max_manifests.is_some() && plan_context.to_snapshot_id.is_some() {
-            return Err(Error::new(
-                ErrorKind::FeatureUnsupported,
-                "Manifest pagination requires a snapshot scan",
-            ));
-        }
         let snapshot_id = plan_context.snapshot.snapshot_id();
         let table_uuid = plan_context.table_metadata.uuid();
-        if cursor.is_some_and(|c| c.snapshot_id != snapshot_id || c.table_uuid != table_uuid) {
+        let incremental_start = plan_context.incremental.as_ref().map(|scan| scan.start);
+        if cursor.is_some_and(|c| {
+            c.snapshot_id != snapshot_id
+                || c.table_uuid != table_uuid
+                || c.incremental != incremental_start
+        }) {
             return Err(Error::new(
                 ErrorKind::DataInvalid,
-                "Scan cursor belongs to a different table or snapshot",
+                "Scan cursor belongs to a different table, snapshot, or snapshot range",
             ));
         }
-
+        let fallback_schema_id = plan_context
+            .snapshot
+            .schema_id()
+            .is_none()
+            .then(|| plan_context.snapshot_schema.schema_id());
+        if cursor.is_some_and(|c| c.fallback_schema_id != fallback_schema_id) {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                "Scan cursor requires the original fallback schema",
+            ));
+        }
         let concurrency_limit_manifest_files = self.concurrency_limit_manifest_files;
         let concurrency_limit_manifest_entries = self.concurrency_limit_manifest_entries;
 
         // used to stream ManifestEntryContexts between stages of the file plan operation
         let (manifest_entry_data_ctx_tx, manifest_entry_data_ctx_rx) =
             channel(concurrency_limit_manifest_files);
-        let (manifest_entry_delete_ctx_tx, manifest_entry_delete_ctx_rx) =
-            channel(concurrency_limit_manifest_files);
 
         // used to stream the results back to the caller
         let (file_scan_task_tx, file_scan_task_rx) = channel(concurrency_limit_manifest_entries);
 
-        let cached_index = max_manifests.and_then(|_| plan_context.paged_delete_index.get());
-        let (delete_file_idx, delete_file_tx) = match cached_index {
+        let ready_index = if plan_context.incremental.is_some() {
+            // The incremental manifest walk rejects delete manifests.
+            Some(
+                plan_context
+                    .paged_delete_index
+                    .get_or_init(DeleteFileIndex::empty),
+            )
+        } else {
+            max_manifests.and_then(|_| plan_context.paged_delete_index.get())
+        };
+        let (delete_file_idx, delete_channels) = match ready_index {
             Some(index) => (index.clone(), None),
             None => {
-                let (index, tx) = DeleteFileIndex::new(self.runtime.clone());
-                (index, Some(tx))
+                let (index, file_tx) = DeleteFileIndex::new(self.runtime.clone());
+                let (entry_tx, entry_rx) = channel(concurrency_limit_manifest_files);
+                (index, Some((entry_tx, entry_rx, file_tx)))
             }
         };
-        let mut next_cursor = None;
-        let manifest_file_contexts = if let Some(to_snapshot_id) = plan_context.to_snapshot_id {
-            plan_context
-                .build_incremental_manifest_file_contexts(
-                    plan_context.from_snapshot_id,
-                    to_snapshot_id,
-                    manifest_entry_data_ctx_tx,
-                    delete_file_idx.clone(),
-                )
-                .await?
-        } else {
-            let manifest_list = plan_context.get_manifest_list().await?;
-            let entries = manifest_list.entries();
-            let start = cursor.map_or(0, |c| c.next_manifest);
-            if cursor.is_some() && start >= entries.len() {
-                return Err(Error::new(
-                    ErrorKind::DataInvalid,
-                    "Scan cursor is outside the manifest list",
-                ));
-            }
-            // Deletes may apply outside their own range. Schedule them first so
-            // blocked data entries cannot prevent the index from completing.
-            let mut contexts = Vec::new();
-            if cached_index.is_none() {
-                plan_context.append_manifest_file_contexts(
-                    &mut contexts,
-                    entries,
-                    ManifestContentType::Deletes,
-                    &manifest_entry_delete_ctx_tx,
-                    &delete_file_idx,
-                )?;
-            }
-
-            let delete_count = contexts.len();
-            let page_size = max_manifests.map_or(usize::MAX, NonZeroUsize::get);
-            let mut end = start;
-            for range in entries[start..].chunks(page_size) {
-                plan_context.append_manifest_file_contexts(
-                    &mut contexts,
-                    range,
-                    ManifestContentType::Data,
-                    &manifest_entry_data_ctx_tx,
-                    &delete_file_idx,
-                )?;
-                end += range.len();
-                // A worker can start on this range. Leave later summaries and
-                // data manifests for the caller's next request.
-                if contexts.len() > delete_count || plan_context.snapshot_bound_predicate.is_none()
-                {
-                    break;
-                }
-            }
-            if end < entries.len() {
-                next_cursor = Some(FileScanCursor {
-                    table_uuid,
-                    snapshot_id,
-                    next_manifest: end,
-                });
-            }
-            contexts
-        };
+        let (contexts, next_manifest) = plan_context
+            .plan_manifest_contexts(
+                cursor.map(|c| c.next_manifest),
+                max_manifests,
+                &manifest_entry_data_ctx_tx,
+                delete_channels.as_ref().map(|(entry_tx, ..)| entry_tx),
+                &delete_file_idx,
+            )
+            .await?;
+        let next_cursor = next_manifest.map(|next_manifest| FileScanCursor {
+            table_uuid,
+            snapshot_id,
+            next_manifest,
+            incremental: incremental_start,
+            fallback_schema_id,
+        });
 
         let mut channel_for_manifest_error = file_scan_task_tx.clone();
         let mut channel_for_data_manifest_entry_error = file_scan_task_tx.clone();
-        let mut channel_for_delete_manifest_entry_error = file_scan_task_tx.clone();
 
         let rt = self.runtime.clone();
 
         // Concurrently load all [`Manifest`]s and stream their [`ManifestEntry`]s
         rt.io().spawn(async move {
-            let result = futures::stream::iter(manifest_file_contexts)
+            let result = futures::stream::iter(contexts)
                 .map(Ok)
                 .try_for_each_concurrent(concurrency_limit_manifest_files, |ctx| async move {
                     ctx.fetch_manifest_and_stream_manifest_entries().await
@@ -647,7 +654,8 @@ impl TableScan {
         });
 
         // Process the delete file [`ManifestEntry`] stream in parallel
-        if let Some(delete_file_tx) = delete_file_tx {
+        if let Some((_, manifest_entry_delete_ctx_rx, delete_file_tx)) = delete_channels {
+            let mut channel_for_delete_manifest_entry_error = file_scan_task_tx.clone();
             let rt = rt.clone();
             let rt_inner = rt.clone();
             rt.cpu().spawn(async move {
@@ -713,7 +721,7 @@ impl TableScan {
             });
         }
 
-        let tasks = if next_cursor.is_some() && cached_index.is_none() {
+        let tasks = if next_cursor.is_some() && ready_index.is_none() {
             // Publish only on clean EOF: an incomplete stream could have built
             // a partial delete index after a manifest read or evaluation error.
             let cache = plan_context.paged_delete_index.clone();
@@ -3665,15 +3673,19 @@ pub mod tests {
             .to_snapshot_id(cursor.snapshot_id())
             .build()
             .unwrap();
-        assert_eq!(
-            incremental
-                .plan_files_page(None, one)
-                .await
-                .err()
-                .unwrap()
-                .kind(),
-            ErrorKind::FeatureUnsupported
-        );
+        let err = incremental
+            .plan_files_page(Some(cursor), one)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        for err in [
+            incremental.plan_files_page(None, one).await.err().unwrap(),
+            incremental.plan_files().await.err().unwrap(),
+        ] {
+            assert_eq!(err.kind(), ErrorKind::FeatureUnsupported);
+            assert!(err.message().contains("delete manifests"));
+        }
         let empty = TableTestFixture::new_empty().table.scan().build().unwrap();
         assert_eq!(
             empty
