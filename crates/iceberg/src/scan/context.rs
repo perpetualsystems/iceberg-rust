@@ -35,8 +35,13 @@ use crate::spec::{
 use crate::util::snapshot::ancestors_between;
 use crate::{Error, ErrorKind, Result};
 
-/// Predicate applied to individual manifest entries during a scan.
-type ManifestEntryFilterFn = dyn Fn(&ManifestEntryRef) -> bool + Send + Sync;
+/// Unique data manifests in newest-snapshot-first order and the snapshots
+/// whose added entries belong to the incremental scan.
+#[derive(Debug)]
+pub(super) struct IncrementalManifests {
+    pub(super) entries: Vec<ManifestFile>,
+    pub(super) snapshot_ids: Arc<HashSet<i64>>,
+}
 
 /// Wraps a [`ManifestFile`] alongside the objects that are needed
 /// to process it in a thread-safe manner
@@ -55,7 +60,7 @@ pub(crate) struct ManifestFileContext {
     case_sensitive: bool,
     partition_spec: Option<PartitionSpecRef>,
     unified_partition_type: Option<Arc<StructType>>,
-    filter_fn: Option<Arc<ManifestEntryFilterFn>>,
+    incremental_snapshot_ids: Option<Arc<HashSet<i64>>>,
 }
 
 /// Wraps a [`ManifestEntryRef`] alongside the objects that are needed
@@ -92,16 +97,22 @@ impl ManifestFileContext {
             case_sensitive,
             partition_spec,
             unified_partition_type,
-            filter_fn,
+            incremental_snapshot_ids,
         } = self;
 
         let manifest = object_cache.get_manifest(&manifest_file).await?;
 
-        for manifest_entry in manifest
-            .entries()
-            .iter()
-            .filter(|entry| filter_fn.as_ref().is_none_or(|filter| filter(entry)))
-        {
+        for manifest_entry in manifest.entries() {
+            if let Some(ids) = &incremental_snapshot_ids
+                && (manifest_entry.status() != crate::spec::ManifestStatus::Added
+                    || manifest_entry.data_file().content_type()
+                        != crate::spec::DataContentType::Data
+                    || manifest_entry
+                        .snapshot_id()
+                        .is_some_and(|id| !ids.contains(&id)))
+            {
+                continue;
+            }
             let manifest_entry_context = ManifestEntryContext {
                 // TODO: refactor to avoid the expensive ManifestEntry clone
                 manifest_entry: manifest_entry.clone(),
@@ -209,8 +220,13 @@ pub(crate) struct PlanContext {
 
     pub unified_partition_type: Option<Arc<StructType>>,
     pub paged_delete_index: Arc<OnceLock<DeleteFileIndex>>,
-    pub from_snapshot_id: Option<i64>,
-    pub to_snapshot_id: Option<i64>,
+    pub(super) incremental: Option<IncrementalScan>,
+}
+
+#[derive(Debug)]
+pub(super) struct IncrementalScan {
+    pub(super) start: super::IncrementalStart,
+    pub(super) manifests: tokio::sync::OnceCell<IncrementalManifests>,
 }
 
 impl PlanContext {
@@ -244,6 +260,7 @@ impl PlanContext {
         content: ManifestContentType,
         sender: &Sender<ManifestEntryContext>,
         delete_file_idx: &DeleteFileIndex,
+        incremental_snapshot_ids: Option<&Arc<HashSet<i64>>>,
     ) -> Result<()> {
         for manifest_file in entries.iter().filter(|m| m.content == content) {
             let partition_bound_predicate = if let Some(filter) = &self.snapshot_bound_predicate {
@@ -273,7 +290,7 @@ impl PlanContext {
                 partition_bound_predicate,
                 sender.clone(),
                 delete_file_idx.clone(),
-                None,
+                incremental_snapshot_ids.cloned(),
             );
 
             contexts.push(mfc);
@@ -288,7 +305,7 @@ impl PlanContext {
         partition_filter: Option<Arc<BoundPredicate>>,
         sender: Sender<ManifestEntryContext>,
         delete_file_index: DeleteFileIndex,
-        filter_fn: Option<Arc<ManifestEntryFilterFn>>,
+        incremental_snapshot_ids: Option<Arc<HashSet<i64>>>,
     ) -> ManifestFileContext {
         let bound_predicates =
             if let (Some(ref partition_bound_predicate), Some(snapshot_bound_predicate)) =
@@ -318,41 +335,41 @@ impl PlanContext {
                 .partition_spec_by_id(manifest_file.partition_spec_id)
                 .cloned(),
             unified_partition_type: self.unified_partition_type.clone(),
-            filter_fn,
+            incremental_snapshot_ids,
         }
     }
 
-    pub(crate) async fn build_incremental_manifest_file_contexts(
+    pub(super) async fn incremental_manifests(&self) -> Result<Option<&IncrementalManifests>> {
+        let Some(scan) = &self.incremental else {
+            return Ok(None);
+        };
+        let manifests = scan
+            .manifests
+            .get_or_try_init(|| self.load_incremental_manifests(scan.start.exclusive_bound()))
+            .await?;
+        Ok(Some(manifests))
+    }
+
+    async fn load_incremental_manifests(
         &self,
         from_snapshot_id: Option<i64>,
-        to_snapshot_id: i64,
-        sender: Sender<ManifestEntryContext>,
-        delete_file_index: DeleteFileIndex,
-    ) -> Result<Vec<ManifestFileContext>> {
-        let snapshots: Vec<SnapshotRef> =
-            ancestors_between(&self.table_metadata, to_snapshot_id, from_snapshot_id)
-                .filter(|snapshot| {
-                    matches!(
-                        snapshot.summary().operation,
-                        crate::spec::Operation::Append | crate::spec::Operation::Overwrite
-                    )
-                })
-                .collect();
+    ) -> Result<IncrementalManifests> {
+        let snapshots: Vec<SnapshotRef> = ancestors_between(
+            &self.table_metadata,
+            self.snapshot.snapshot_id(),
+            from_snapshot_id,
+        )
+        .filter(|snapshot| {
+            matches!(
+                snapshot.summary().operation,
+                crate::spec::Operation::Append | crate::spec::Operation::Overwrite
+            )
+        })
+        .collect();
         let snapshot_ids: HashSet<i64> = snapshots
             .iter()
             .map(|snapshot| snapshot.snapshot_id())
             .collect();
-        let filter_snapshot_ids = snapshot_ids.clone();
-        let filter_fn: Arc<ManifestEntryFilterFn> = Arc::new(move |entry| {
-            matches!(entry.status(), crate::spec::ManifestStatus::Added)
-                && matches!(
-                    entry.data_file().content_type(),
-                    crate::spec::DataContentType::Data
-                )
-                && entry
-                    .snapshot_id()
-                    .is_none_or(|id| filter_snapshot_ids.contains(&id))
-        });
         // ⚠️ Each snapshot's list repeats every manifest an earlier one added
         // that it kept, so a manifest added inside the range turns up once per
         // later snapshot in it as well. Its files must be read once.
@@ -368,7 +385,7 @@ impl PlanContext {
         // their files are no longer `Added`, so only the list of the snapshot
         // that added a file still holds it as added.
         let mut seen_manifests = HashSet::new();
-        let mut contexts = Vec::new();
+        let mut entries = Vec::new();
         for snapshot in snapshots {
             let manifest_list = self
                 .object_cache
@@ -387,30 +404,13 @@ impl PlanContext {
                         "Incremental scan does not support delete manifests",
                     ));
                 }
-                let partition_filter = if let Some(filter) = &self.snapshot_bound_predicate {
-                    let predicate =
-                        self.get_partition_filter(manifest_file.partition_spec_id, filter)?;
-                    if !self
-                        .manifest_evaluator_cache
-                        .get(manifest_file.partition_spec_id, predicate.clone())
-                        .eval(manifest_file)?
-                    {
-                        continue;
-                    }
-                    Some(predicate)
-                } else {
-                    None
-                };
-                contexts.push(self.create_manifest_file_context(
-                    manifest_file,
-                    partition_filter,
-                    sender.clone(),
-                    delete_file_index.clone(),
-                    Some(filter_fn.clone()),
-                ));
+                entries.push(manifest_file.clone());
             }
         }
-        Ok(contexts)
+        Ok(IncrementalManifests {
+            entries,
+            snapshot_ids: Arc::new(snapshot_ids),
+        })
     }
 }
 
@@ -420,6 +420,8 @@ mod tests {
 
     use futures::TryStreamExt;
 
+    use crate::ErrorKind;
+    use crate::scan::{FileScanCursor, FileScanTaskStream};
     use crate::spec::{Operation, Snapshot};
     use crate::table::Table;
     use crate::transaction::tests::{
@@ -455,24 +457,176 @@ mod tests {
         apply_updates_to_table(&table, &updates)
     }
 
-    /// The data files an incremental scan from `from` to `to` plans, sorted,
-    /// with any file planned twice listed twice.
-    async fn planned(table: &Table, from: i64, to: i64) -> Vec<String> {
-        let mut paths: Vec<String> = table
-            .scan()
-            .from_snapshot_id(from)
-            .to_snapshot_id(to)
-            .build()
-            .unwrap()
-            .plan_files()
-            .await
-            .unwrap()
+    async fn paths(tasks: FileScanTaskStream) -> Vec<String> {
+        let mut paths: Vec<_> = tasks
             .map_ok(|task| task.data_file_path().to_string())
             .try_collect()
             .await
             .unwrap();
         paths.sort();
         paths
+    }
+
+    /// Check both planning APIs against each history's expected file paths,
+    /// including duplicates. Rebuild the scan between one-manifest pages.
+    async fn planned(table: &Table, from: i64, to: i64) -> Vec<String> {
+        let scan = || {
+            table
+                .scan()
+                .from_snapshot_id(from)
+                .to_snapshot_id(to)
+                .build()
+                .unwrap()
+        };
+        let expected = paths(scan().plan_files().await.unwrap()).await;
+        let mut paged = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = scan()
+                .plan_files_page(cursor, 1.try_into().unwrap())
+                .await
+                .unwrap();
+            paged.extend(paths(page.tasks).await);
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        paged.sort();
+        assert_eq!(paged, expected);
+        paged
+    }
+
+    async fn append_one(table: Table, path: &str) -> Table {
+        let file = make_data_file(&table, path, 1);
+        append_files(table, vec![file]).await
+    }
+
+    #[tokio::test]
+    async fn incremental_cursor_pins_both_ends_across_cold_resumes() {
+        let table = append_one(make_v2_minimal_table(), "seed").await;
+        let seed = head(&table);
+        let table = append_one(table, "a").await;
+        let a = head(&table);
+        let table = append_one(table, "b").await;
+        let end = head(&table);
+        let one = 1.try_into().unwrap();
+        let scan = table
+            .scan()
+            .from_snapshot_id(seed)
+            .to_snapshot_id(end)
+            .build()
+            .unwrap();
+        let page = scan.plan_files_page(None, one).await.unwrap();
+        let mut files = paths(page.tasks).await;
+        assert_eq!(files.len(), 1);
+        let cursor: FileScanCursor =
+            serde_json::from_slice(&serde_json::to_vec(&page.next_cursor.unwrap()).unwrap())
+                .unwrap();
+
+        let table = append_one(table, "beyond the range").await;
+        for builder in [
+            table.scan().snapshot_id(end),
+            table.scan().to_snapshot_id(end),
+            table.scan().from_snapshot_id(a).to_snapshot_id(end),
+            table
+                .scan()
+                .from_snapshot_id(seed)
+                .to_snapshot_id(head(&table)),
+        ] {
+            let err = builder
+                .build()
+                .unwrap()
+                .plan_files_page(Some(cursor), one)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        }
+        let scan = table
+            .scan()
+            .from_snapshot_id(seed)
+            .to_snapshot_id(cursor.snapshot_id())
+            .build()
+            .unwrap();
+        let last = scan
+            .plan_files_page(Some(cursor), 4.try_into().unwrap())
+            .await
+            .unwrap();
+        assert!(last.next_cursor.is_none());
+        files.extend(paths(last.tasks).await);
+        files.sort();
+        assert_eq!(files, ["a", "b"]);
+
+        let unbounded = table.scan().to_snapshot_id(end).build().unwrap();
+        let first = unbounded.plan_files_page(None, one).await.unwrap();
+        let mut all = paths(first.tasks).await;
+        let cursor = first.next_cursor.unwrap();
+        let last = unbounded
+            .plan_files_page(Some(cursor), 2.try_into().unwrap())
+            .await
+            .unwrap();
+        assert!(last.next_cursor.is_none());
+        all.extend(paths(last.tasks).await);
+        all.sort();
+        assert_eq!(all, ["a", "b", "seed"]);
+
+        let mut expired = table.metadata().clone();
+        expired.snapshots.remove(&seed);
+        let table = table.with_metadata(Arc::new(expired));
+        let scan = table.scan().to_snapshot_id(end).build().unwrap();
+        assert_eq!(
+            scan.plan_files_page(Some(cursor), one)
+                .await
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::DataInvalid
+        );
+    }
+
+    #[tokio::test]
+    async fn incremental_pages_read_only_the_selected_manifests_and_retry() {
+        let table = append_one(make_v2_minimal_table(), "a").await;
+        let table = append_one(table, "b").await;
+        let table = Table::builder()
+            .metadata(table.metadata_ref())
+            .identifier(table.identifier().clone())
+            .file_io(table.file_io().clone())
+            .runtime(table.runtime().clone())
+            .disable_cache()
+            .build()
+            .unwrap();
+        let end = table.metadata().current_snapshot().unwrap();
+        let manifests = table.manifest_list_reader(end).load().await.unwrap();
+        assert_eq!(manifests.entries().len(), 2);
+        let later = &manifests.entries()[1].manifest_path;
+        let io = table.file_io();
+        let bytes = io.new_input(later).unwrap().read().await.unwrap();
+        io.delete(later).await.unwrap();
+
+        let scan = table
+            .scan()
+            .to_snapshot_id(end.snapshot_id())
+            .build()
+            .unwrap();
+        let one = 1.try_into().unwrap();
+        let first = scan.plan_files_page(None, one).await.unwrap();
+        let mut files = paths(first.tasks).await;
+        assert_eq!(files.len(), 1);
+        let cursor = first.next_cursor.unwrap();
+
+        // The same scan has already indexed the lists. The missing second
+        // manifest fails only its own page, and the input cursor can retry it.
+        io.delete(end.manifest_list()).await.unwrap();
+        let second = scan.plan_files_page(Some(cursor), one).await.unwrap();
+        assert!(second.tasks.try_collect::<Vec<_>>().await.is_err());
+        io.new_output(later).unwrap().write(bytes).await.unwrap();
+        let retry = scan.plan_files_page(Some(cursor), one).await.unwrap();
+        assert!(retry.next_cursor.is_none());
+        files.extend(paths(retry.tasks).await);
+        files.sort();
+        assert_eq!(files, ["a", "b"]);
     }
 
     #[tokio::test]
