@@ -585,6 +585,7 @@ mod tests {
         let table = append_one(table, "a").await;
         let a = head(&table);
         let table = append_one(table, "b").await;
+        let table = append_one(table, "c").await;
         let end = head(&table);
         let one = 1.try_into().unwrap();
         let scan = table
@@ -604,6 +605,7 @@ mod tests {
         for builder in [
             table.scan().snapshot_id(end),
             table.scan().to_snapshot_id(end),
+            // Offset 1 is valid in both ranges, so only the lower bound differs.
             table.scan().from_snapshot_id(a).to_snapshot_id(end),
             table
                 .scan()
@@ -632,20 +634,20 @@ mod tests {
         assert!(last.next_cursor.is_none());
         files.extend(paths(last.tasks).await);
         files.sort();
-        assert_eq!(files, ["a", "b"]);
+        assert_eq!(files, ["a", "b", "c"]);
 
         let unbounded = table.scan().to_snapshot_id(end).build().unwrap();
         let first = unbounded.plan_files_page(None, one).await.unwrap();
         let mut all = paths(first.tasks).await;
         let cursor = first.next_cursor.unwrap();
         let last = unbounded
-            .plan_files_page(Some(cursor), 2.try_into().unwrap())
+            .plan_files_page(Some(cursor), 3.try_into().unwrap())
             .await
             .unwrap();
         assert!(last.next_cursor.is_none());
         all.extend(paths(last.tasks).await);
         all.sort();
-        assert_eq!(all, ["a", "b", "seed"]);
+        assert_eq!(all, ["a", "b", "c", "seed"]);
 
         let mut expired = table.metadata().clone();
         expired.snapshots.remove(&seed);
