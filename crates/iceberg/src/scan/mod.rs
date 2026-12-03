@@ -535,9 +535,11 @@ impl TableScan {
     ///
     /// Snapshot scans consider applicable delete manifests throughout the snapshot.
     /// After a successful page, the same scan can reuse its delete index.
-    /// Incremental scans first load the manifest lists of append and overwrite
-    /// snapshots in the range and deduplicate their data manifests. The same scan
-    /// reuses that list across pages. A newly built scan reconstructs it on resume.
+    /// An incremental scan walks one manifest list per append or overwrite snapshot
+    /// in the range to build a deduplicated list of data manifests. Reuse the scan
+    /// across pages to avoid repeating that walk. A new scan rebuilds the list on
+    /// resume. Reusing the table can serve manifest lists from its object cache.
+    /// With a cold or disabled cache, each rebuild reads all those lists from storage.
     pub async fn plan_files_page(
         &self,
         cursor: Option<FileScanCursor>,

@@ -489,6 +489,17 @@ mod tests {
         table.metadata().current_snapshot_id().unwrap()
     }
 
+    fn without_cache(table: &Table) -> Table {
+        Table::builder()
+            .metadata(table.metadata_ref())
+            .identifier(table.identifier().clone())
+            .file_io(table.file_io().clone())
+            .runtime(table.runtime().clone())
+            .disable_cache()
+            .build()
+            .unwrap()
+    }
+
     /// `table` with snapshot `id` changed by `change`, for histories the
     /// transaction actions do not write.
     fn with_snapshot(table: &Table, id: i64, change: impl FnOnce(&mut Snapshot)) -> Table {
@@ -563,6 +574,20 @@ mod tests {
         let mut other = make_data_file(&table, "other", 1);
         other.partition = Struct::from_iter([Some(Literal::long(100))]);
         let table = append_files(table, vec![other]).await;
+        let table = without_cache(&table);
+        let end = table.metadata().current_snapshot().unwrap();
+        let list = table.manifest_list_reader(end).load().await.unwrap();
+        let other_manifest = list
+            .entries()
+            .iter()
+            .find(|manifest| manifest.added_snapshot_id == end.snapshot_id())
+            .expect("the second append added a manifest for other");
+        // Opening this manifest would fail before file-level pruning could run.
+        table
+            .file_io()
+            .delete(&other_manifest.manifest_path)
+            .await
+            .unwrap();
         let scan = table
             .scan()
             .to_snapshot_id(head(&table))
@@ -666,23 +691,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn incremental_resume_rejects_a_changed_fallback_schema() {
+    async fn paged_scans_resume_only_with_the_original_fallback_schema() {
         let table = append_one(make_v2_minimal_table(), "a").await;
         let table = append_one(table, "b").await;
         let end = head(&table);
         let table = with_snapshot(&table, end, |snapshot| snapshot.schema_id = None);
-        let scan = |table: &Table| {
-            table
-                .scan()
-                .to_snapshot_id(end)
-                .with_filter(Reference::new("y").equal_to(Datum::long(7)))
-                .build()
-                .unwrap()
-        };
-        let one = 1.try_into().unwrap();
-        let first = scan(&table).plan_files_page(None, one).await.unwrap();
-        assert_eq!(paths(first.tasks).await.len(), 1);
-        let cursor = first.next_cursor.unwrap();
 
         // Keep both field IDs but swap their names. The same filter still binds.
         let mut fields = table
@@ -703,15 +716,46 @@ mod tests {
             .build()
             .unwrap()
             .metadata;
-        let table = table.with_metadata(Arc::new(metadata));
+        let changed_table = table.clone().with_metadata(Arc::new(metadata));
 
-        let err = scan(&table)
-            .plan_files_page(Some(cursor), one)
-            .await
-            .err()
-            .expect("resuming would bind y to a different field");
-        assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        assert!(err.message().contains("schema"));
+        for incremental in [false, true] {
+            let scan = |table: &Table| {
+                let builder = table
+                    .scan()
+                    .with_filter(Reference::new("y").equal_to(Datum::long(7)));
+                if incremental {
+                    builder.to_snapshot_id(end)
+                } else {
+                    builder.snapshot_id(end)
+                }
+                .build()
+                .unwrap()
+            };
+            let one = 1.try_into().unwrap();
+            let first = scan(&table).plan_files_page(None, one).await.unwrap();
+            let mut files = paths(first.tasks).await;
+            assert_eq!(files.len(), 1);
+            let cursor: FileScanCursor =
+                serde_json::from_slice(&serde_json::to_vec(&first.next_cursor.unwrap()).unwrap())
+                    .unwrap();
+
+            let second = scan(&table)
+                .plan_files_page(Some(cursor), one)
+                .await
+                .unwrap();
+            assert!(second.next_cursor.is_none());
+            files.extend(paths(second.tasks).await);
+            files.sort();
+            assert_eq!(files, ["a", "b"]);
+
+            let err = scan(&changed_table)
+                .plan_files_page(Some(cursor), one)
+                .await
+                .err()
+                .expect("resuming would bind y to a different field");
+            assert_eq!(err.kind(), ErrorKind::DataInvalid);
+            assert!(err.message().contains("schema"));
+        }
     }
 
     #[tokio::test]
@@ -758,14 +802,7 @@ mod tests {
     async fn incremental_pages_read_only_the_selected_manifests_and_retry() {
         let table = append_one(make_v2_minimal_table(), "a").await;
         let table = append_one(table, "b").await;
-        let table = Table::builder()
-            .metadata(table.metadata_ref())
-            .identifier(table.identifier().clone())
-            .file_io(table.file_io().clone())
-            .runtime(table.runtime().clone())
-            .disable_cache()
-            .build()
-            .unwrap();
+        let table = without_cache(&table);
         let end = table.metadata().current_snapshot().unwrap();
         let manifests = table.manifest_list_reader(end).load().await.unwrap();
         assert_eq!(manifests.entries().len(), 2);
