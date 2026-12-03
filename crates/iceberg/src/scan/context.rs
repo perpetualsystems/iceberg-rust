@@ -421,8 +421,9 @@ mod tests {
     use futures::TryStreamExt;
 
     use crate::ErrorKind;
+    use crate::expr::Reference;
     use crate::scan::{FileScanCursor, FileScanTaskStream};
-    use crate::spec::{Operation, Snapshot};
+    use crate::spec::{Datum, Operation, Schema, Snapshot};
     use crate::table::Table;
     use crate::transaction::tests::{
         append_files, apply_updates_to_table, make_data_file, make_v2_minimal_table,
@@ -583,6 +584,55 @@ mod tests {
                 .kind(),
             ErrorKind::DataInvalid
         );
+    }
+
+    #[tokio::test]
+    async fn incremental_resume_rejects_a_changed_fallback_schema() {
+        let table = append_one(make_v2_minimal_table(), "a").await;
+        let table = append_one(table, "b").await;
+        let end = head(&table);
+        let table = with_snapshot(&table, end, |snapshot| snapshot.schema_id = None);
+        let scan = |table: &Table| {
+            table
+                .scan()
+                .to_snapshot_id(end)
+                .with_filter(Reference::new("y").equal_to(Datum::long(7)))
+                .build()
+                .unwrap()
+        };
+        let one = 1.try_into().unwrap();
+        let first = scan(&table).plan_files_page(None, one).await.unwrap();
+        assert_eq!(paths(first.tasks).await.len(), 1);
+        let cursor = first.next_cursor.unwrap();
+
+        // Keep both field IDs but swap their names. The same filter still binds.
+        let mut fields = table
+            .metadata()
+            .current_schema()
+            .as_struct()
+            .fields()
+            .to_vec();
+        Arc::make_mut(&mut fields[1]).name = "z".to_string();
+        Arc::make_mut(&mut fields[2]).name = "y".to_string();
+        let renamed = Schema::builder().with_fields(fields).build().unwrap();
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_current_schema(renamed)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+        let table = table.with_metadata(Arc::new(metadata));
+
+        let err = scan(&table)
+            .plan_files_page(Some(cursor), one)
+            .await
+            .err()
+            .expect("resuming would bind y to a different field");
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(err.message().contains("schema"));
     }
 
     #[tokio::test]

@@ -43,7 +43,7 @@ use crate::metadata_columns::{
 };
 use crate::runtime::Runtime;
 use crate::spec::{
-    DataContentType, ManifestContentType, Schema, SchemaRef, SnapshotRef, StructType,
+    DataContentType, ManifestContentType, Schema, SchemaId, SchemaRef, SnapshotRef, StructType,
 };
 use crate::table::Table;
 use crate::util::available_parallelism;
@@ -63,6 +63,9 @@ pub struct FileScanCursor {
     next_manifest: usize,
     #[serde(default)]
     incremental: Option<IncrementalStart>,
+    // Older snapshots can omit their schema ID and bind to the current table schema.
+    #[serde(default)]
+    fallback_schema_id: Option<SchemaId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -523,7 +526,8 @@ impl TableScan {
     /// Pass `None` to start. Resume with the same table, snapshot or snapshot
     /// range, projection, and filter. An incremental scan excludes its lower bound
     /// and includes its upper bound, even if a newer snapshot is committed between
-    /// pages. Retry a failed page from its input cursor.
+    /// pages. If the snapshot omits its schema ID, resume requires the same current
+    /// table schema used to plan the first page. Retry a failed page from its input cursor.
     ///
     /// Snapshot scans consider applicable delete manifests throughout the snapshot.
     /// After a successful page, the same scan can reuse its delete index.
@@ -566,6 +570,17 @@ impl TableScan {
             return Err(Error::new(
                 ErrorKind::DataInvalid,
                 "Scan cursor belongs to a different table, snapshot, or snapshot range",
+            ));
+        }
+        let fallback_schema_id = plan_context
+            .snapshot
+            .schema_id()
+            .is_none()
+            .then(|| plan_context.snapshot_schema.schema_id());
+        if cursor.is_some_and(|c| c.fallback_schema_id != fallback_schema_id) {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                "Scan cursor requires the original fallback schema",
             ));
         }
         let concurrency_limit_manifest_files = self.concurrency_limit_manifest_files;
@@ -641,6 +656,7 @@ impl TableScan {
             snapshot_id,
             next_manifest: end,
             incremental: incremental_start,
+            fallback_schema_id,
         });
 
         let mut channel_for_manifest_error = file_scan_task_tx.clone();
