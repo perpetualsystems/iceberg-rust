@@ -525,7 +525,13 @@ impl TableScan {
     /// range, projection, and filter. An incremental scan excludes its lower bound
     /// and includes its upper bound, even if a newer snapshot is committed between
     /// pages. If the snapshot omits its schema ID, resume requires the same current
-    /// table schema used to plan the first page. Retry a failed page from its input cursor.
+    /// table schema used to plan the first page.
+    ///
+    /// After a transient read failure, retry the page from its input cursor.
+    /// If snapshot expiration removes part of the pinned range from refreshed
+    /// table metadata, rebuilding or resuming the scan returns [`ErrorKind::DataInvalid`].
+    /// To continue that range, use table metadata that still contains its history
+    /// and ensure its manifest lists and manifests are still readable.
     ///
     /// Snapshot scans consider applicable delete manifests throughout the snapshot.
     /// After a successful page, the same scan can reuse its delete index.
