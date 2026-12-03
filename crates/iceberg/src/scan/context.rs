@@ -16,6 +16,7 @@
 // under the License.
 
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock};
 
 use futures::channel::mpsc::Sender;
@@ -253,81 +254,120 @@ impl PlanContext {
         )
     }
 
-    pub(crate) fn append_manifest_file_contexts(
+    pub(super) async fn plan_manifest_contexts(
         &self,
-        contexts: &mut Vec<ManifestFileContext>,
-        entries: &[ManifestFile],
-        content: ManifestContentType,
-        sender: &Sender<ManifestEntryContext>,
-        delete_file_idx: &DeleteFileIndex,
-        incremental_snapshot_ids: Option<&Arc<HashSet<i64>>>,
-    ) -> Result<()> {
-        for manifest_file in entries.iter().filter(|m| m.content == content) {
-            let partition_bound_predicate = if let Some(filter) = &self.snapshot_bound_predicate {
-                let partition_bound_predicate =
-                    self.get_partition_filter(manifest_file.partition_spec_id, filter)?;
-
-                // evaluate the ManifestFile against the partition filter. Skip
-                // if it cannot contain any matching rows
-                if !self
-                    .manifest_evaluator_cache
-                    .get(
-                        manifest_file.partition_spec_id,
-                        partition_bound_predicate.clone(),
-                    )
-                    .eval(manifest_file)?
-                {
-                    continue;
-                }
-
-                Some(partition_bound_predicate)
-            } else {
-                None
-            };
-
-            let mfc = self.create_manifest_file_context(
-                manifest_file,
-                partition_bound_predicate,
-                sender.clone(),
-                delete_file_idx.clone(),
-                incremental_snapshot_ids.cloned(),
-            );
-
-            contexts.push(mfc);
+        next_manifest: Option<usize>,
+        max_manifests: Option<NonZeroUsize>,
+        data_sender: &Sender<ManifestEntryContext>,
+        delete_sender: Option<&Sender<ManifestEntryContext>>,
+        delete_index: &DeleteFileIndex,
+    ) -> Result<(Vec<ManifestFileContext>, Option<usize>)> {
+        let mut contexts = Vec::new();
+        if let Some(scan) = &self.incremental
+            && max_manifests.is_none()
+            && scan.manifests.get().is_none()
+        {
+            // Without a page boundary, prune each manifest as we encounter it.
+            self.visit_incremental_manifests(scan.start.exclusive_bound(), |manifest, ids| {
+                self.append_manifest_context(
+                    &mut contexts,
+                    manifest,
+                    data_sender,
+                    delete_index,
+                    Some(ids),
+                )
+            })
+            .await?;
+            return Ok((contexts, None));
         }
 
-        Ok(())
+        let snapshot_list;
+        let incremental = self.incremental_manifests().await?;
+        let entries = if let Some(manifests) = incremental {
+            manifests.entries.as_slice()
+        } else {
+            snapshot_list = self.get_manifest_list().await?;
+            snapshot_list.entries()
+        };
+        let start = next_manifest.unwrap_or(0);
+        if next_manifest.is_some() && start >= entries.len() {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                "Scan cursor is outside the manifest list",
+            ));
+        }
+
+        // Snapshot deletes can apply outside their page. Schedule them first
+        // so blocked data entries cannot prevent the index from completing.
+        if let Some(sender) = delete_sender
+            && incremental.is_none()
+        {
+            for manifest in entries
+                .iter()
+                .filter(|m| m.content == ManifestContentType::Deletes)
+            {
+                self.append_manifest_context(&mut contexts, manifest, sender, delete_index, None)?;
+            }
+        }
+        let delete_count = contexts.len();
+        let page_size = max_manifests.map_or(usize::MAX, NonZeroUsize::get);
+        let mut end = start;
+        for range in entries[start..].chunks(page_size) {
+            for manifest in range
+                .iter()
+                .filter(|m| m.content == ManifestContentType::Data)
+            {
+                self.append_manifest_context(
+                    &mut contexts,
+                    manifest,
+                    data_sender,
+                    delete_index,
+                    incremental.map(|m| &m.snapshot_ids),
+                )?;
+            }
+            end += range.len();
+            if contexts.len() > delete_count || self.snapshot_bound_predicate.is_none() {
+                break;
+            }
+        }
+        Ok((contexts, (end < entries.len()).then_some(end)))
     }
 
-    fn create_manifest_file_context(
+    fn append_manifest_context(
         &self,
+        contexts: &mut Vec<ManifestFileContext>,
         manifest_file: &ManifestFile,
-        partition_filter: Option<Arc<BoundPredicate>>,
-        sender: Sender<ManifestEntryContext>,
-        delete_file_index: DeleteFileIndex,
-        incremental_snapshot_ids: Option<Arc<HashSet<i64>>>,
-    ) -> ManifestFileContext {
-        let bound_predicates =
-            if let (Some(ref partition_bound_predicate), Some(snapshot_bound_predicate)) =
-                (partition_filter, &self.snapshot_bound_predicate)
+        sender: &Sender<ManifestEntryContext>,
+        delete_file_index: &DeleteFileIndex,
+        incremental_snapshot_ids: Option<&Arc<HashSet<i64>>>,
+    ) -> Result<()> {
+        let bound_predicates = if let Some(filter) = &self.snapshot_bound_predicate {
+            let partition_filter =
+                self.get_partition_filter(manifest_file.partition_spec_id, filter)?;
+            if !self
+                .manifest_evaluator_cache
+                .get(manifest_file.partition_spec_id, partition_filter.clone())
+                .eval(manifest_file)?
             {
-                Some(Arc::new(BoundPredicates {
-                    partition_bound_predicate: partition_bound_predicate.as_ref().clone(),
-                    snapshot_bound_predicate: snapshot_bound_predicate.as_ref().clone(),
-                }))
-            } else {
-                None
-            };
+                return Ok(());
+            }
+            Some(Arc::new(BoundPredicates {
+                partition_bound_predicate: partition_filter.as_ref().clone(),
+                snapshot_bound_predicate: filter.as_ref().clone(),
+            }))
+        } else {
+            None
+        };
 
-        ManifestFileContext {
+        contexts.push(ManifestFileContext {
             manifest_file: manifest_file.clone(),
             bound_predicates,
-            sender,
+            sender: sender.clone(),
             object_cache: self.object_cache.clone(),
             snapshot_schema: self.snapshot_schema.clone(),
             field_ids: self.field_ids.clone(),
             expression_evaluator_cache: self.expression_evaluator_cache.clone(),
-            delete_file_index,
+            delete_file_index: delete_file_index.clone(),
             name_mapping: self.name_mapping.clone(),
             case_sensitive: self.case_sensitive,
             partition_spec: self
@@ -335,25 +375,39 @@ impl PlanContext {
                 .partition_spec_by_id(manifest_file.partition_spec_id)
                 .cloned(),
             unified_partition_type: self.unified_partition_type.clone(),
-            incremental_snapshot_ids,
-        }
+            incremental_snapshot_ids: incremental_snapshot_ids.cloned(),
+        });
+        Ok(())
     }
 
-    pub(super) async fn incremental_manifests(&self) -> Result<Option<&IncrementalManifests>> {
+    async fn incremental_manifests(&self) -> Result<Option<&IncrementalManifests>> {
         let Some(scan) = &self.incremental else {
             return Ok(None);
         };
         let manifests = scan
             .manifests
-            .get_or_try_init(|| self.load_incremental_manifests(scan.start.exclusive_bound()))
+            .get_or_try_init(|| async {
+                let mut entries = Vec::new();
+                let snapshot_ids = self
+                    .visit_incremental_manifests(scan.start.exclusive_bound(), |manifest, _| {
+                        entries.push(manifest.clone());
+                        Ok(())
+                    })
+                    .await?;
+                Ok::<_, Error>(IncrementalManifests {
+                    entries,
+                    snapshot_ids,
+                })
+            })
             .await?;
         Ok(Some(manifests))
     }
 
-    async fn load_incremental_manifests(
+    async fn visit_incremental_manifests(
         &self,
         from_snapshot_id: Option<i64>,
-    ) -> Result<IncrementalManifests> {
+        mut visit: impl FnMut(&ManifestFile, &Arc<HashSet<i64>>) -> Result<()>,
+    ) -> Result<Arc<HashSet<i64>>> {
         let snapshots: Vec<SnapshotRef> = ancestors_between(
             &self.table_metadata,
             self.snapshot.snapshot_id(),
@@ -366,10 +420,12 @@ impl PlanContext {
             )
         })
         .collect();
-        let snapshot_ids: HashSet<i64> = snapshots
-            .iter()
-            .map(|snapshot| snapshot.snapshot_id())
-            .collect();
+        let snapshot_ids: Arc<HashSet<i64>> = Arc::new(
+            snapshots
+                .iter()
+                .map(|snapshot| snapshot.snapshot_id())
+                .collect(),
+        );
         // ⚠️ Each snapshot's list repeats every manifest an earlier one added
         // that it kept, so a manifest added inside the range turns up once per
         // later snapshot in it as well. Its files must be read once.
@@ -385,7 +441,6 @@ impl PlanContext {
         // their files are no longer `Added`, so only the list of the snapshot
         // that added a file still holds it as added.
         let mut seen_manifests = HashSet::new();
-        let mut entries = Vec::new();
         for snapshot in snapshots {
             let manifest_list = self
                 .object_cache
@@ -404,13 +459,10 @@ impl PlanContext {
                         "Incremental scan does not support delete manifests",
                     ));
                 }
-                entries.push(manifest_file.clone());
+                visit(manifest_file, &snapshot_ids)?;
             }
         }
-        Ok(IncrementalManifests {
-            entries,
-            snapshot_ids: Arc::new(snapshot_ids),
-        })
+        Ok(snapshot_ids)
     }
 }
 
@@ -423,7 +475,7 @@ mod tests {
     use crate::ErrorKind;
     use crate::expr::Reference;
     use crate::scan::{FileScanCursor, FileScanTaskStream};
-    use crate::spec::{Datum, Operation, Schema, Snapshot};
+    use crate::spec::{Datum, Literal, Operation, Schema, Snapshot, Struct};
     use crate::table::Table;
     use crate::transaction::tests::{
         append_files, apply_updates_to_table, make_data_file, make_v2_minimal_table,
@@ -501,6 +553,29 @@ mod tests {
     async fn append_one(table: Table, path: &str) -> Table {
         let file = make_data_file(&table, path, 1);
         append_files(table, vec![file]).await
+    }
+
+    #[tokio::test]
+    async fn unpaged_incremental_scan_prunes_without_building_the_page_index() {
+        let table = append_one(make_v2_minimal_table(), "matching").await;
+        let mut other = make_data_file(&table, "other", 1);
+        other.partition = Struct::from_iter([Some(Literal::long(100))]);
+        let table = append_files(table, vec![other]).await;
+        let scan = table
+            .scan()
+            .to_snapshot_id(head(&table))
+            .with_filter(Reference::new("x").equal_to(Datum::long(300)))
+            .build()
+            .unwrap();
+        assert_eq!(paths(scan.plan_files().await.unwrap()).await, ["matching"]);
+        let incremental = scan
+            .plan_context
+            .as_ref()
+            .unwrap()
+            .incremental
+            .as_ref()
+            .unwrap();
+        assert!(incremental.manifests.get().is_none());
     }
 
     #[tokio::test]

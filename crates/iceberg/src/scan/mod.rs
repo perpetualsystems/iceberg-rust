@@ -42,9 +42,7 @@ use crate::metadata_columns::{
     RESERVED_FIELD_ID_PARTITION, get_metadata_field_id, is_metadata_column_name,
 };
 use crate::runtime::Runtime;
-use crate::spec::{
-    DataContentType, ManifestContentType, Schema, SchemaId, SchemaRef, SnapshotRef, StructType,
-};
+use crate::spec::{DataContentType, Schema, SchemaId, SchemaRef, SnapshotRef, StructType};
 use crate::table::Table;
 use crate::util::available_parallelism;
 use crate::util::snapshot::ancestors_of;
@@ -603,58 +601,21 @@ impl TableScan {
                 (index, Some(tx))
             }
         };
-        let snapshot_list;
-        let incremental = plan_context.incremental_manifests().await?;
-        let entries = if let Some(manifests) = incremental {
-            manifests.entries.as_slice()
-        } else {
-            snapshot_list = plan_context.get_manifest_list().await?;
-            snapshot_list.entries()
-        };
-        let start = cursor.map_or(0, |c| c.next_manifest);
-        if cursor.is_some() && start >= entries.len() {
-            return Err(Error::new(
-                ErrorKind::DataInvalid,
-                "Scan cursor is outside the manifest list",
-            ));
-        }
-        // Deletes may apply outside their own range. Schedule them first so
-        // blocked data entries cannot prevent the index from completing.
-        let mut contexts = Vec::new();
-        if cached_index.is_none() && incremental.is_none() {
-            plan_context.append_manifest_file_contexts(
-                &mut contexts,
-                entries,
-                ManifestContentType::Deletes,
-                &manifest_entry_delete_ctx_tx,
-                &delete_file_idx,
-                None,
-            )?;
-        }
-
-        let delete_count = contexts.len();
-        let page_size = max_manifests.map_or(usize::MAX, NonZeroUsize::get);
-        let mut end = start;
-        for range in entries[start..].chunks(page_size) {
-            plan_context.append_manifest_file_contexts(
-                &mut contexts,
-                range,
-                ManifestContentType::Data,
+        let (contexts, next_manifest) = plan_context
+            .plan_manifest_contexts(
+                cursor.map(|c| c.next_manifest),
+                max_manifests,
                 &manifest_entry_data_ctx_tx,
+                cached_index
+                    .is_none()
+                    .then_some(&manifest_entry_delete_ctx_tx),
                 &delete_file_idx,
-                incremental.map(|m| &m.snapshot_ids),
-            )?;
-            end += range.len();
-            // A worker can start on this range. Leave later summaries and
-            // data manifests for the caller's next request.
-            if contexts.len() > delete_count || plan_context.snapshot_bound_predicate.is_none() {
-                break;
-            }
-        }
-        let next_cursor = (end < entries.len()).then_some(FileScanCursor {
+            )
+            .await?;
+        let next_cursor = next_manifest.map(|next_manifest| FileScanCursor {
             table_uuid,
             snapshot_id,
-            next_manifest: end,
+            next_manifest,
             incremental: incremental_start,
             fallback_schema_id,
         });
