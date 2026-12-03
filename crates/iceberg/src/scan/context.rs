@@ -299,9 +299,7 @@ impl PlanContext {
 
         // Snapshot deletes can apply outside their page. Schedule them first
         // so blocked data entries cannot prevent the index from completing.
-        if let Some(sender) = delete_sender
-            && incremental.is_none()
-        {
+        if let Some(sender) = delete_sender {
             for manifest in entries
                 .iter()
                 .filter(|m| m.content == ManifestContentType::Deletes)

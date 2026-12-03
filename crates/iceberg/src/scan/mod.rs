@@ -587,18 +587,26 @@ impl TableScan {
         // used to stream ManifestEntryContexts between stages of the file plan operation
         let (manifest_entry_data_ctx_tx, manifest_entry_data_ctx_rx) =
             channel(concurrency_limit_manifest_files);
-        let (manifest_entry_delete_ctx_tx, manifest_entry_delete_ctx_rx) =
-            channel(concurrency_limit_manifest_files);
 
         // used to stream the results back to the caller
         let (file_scan_task_tx, file_scan_task_rx) = channel(concurrency_limit_manifest_entries);
 
-        let cached_index = max_manifests.and_then(|_| plan_context.paged_delete_index.get());
-        let (delete_file_idx, delete_file_tx) = match cached_index {
+        let ready_index = if plan_context.incremental.is_some() {
+            // The incremental manifest walk rejects delete manifests.
+            Some(
+                plan_context
+                    .paged_delete_index
+                    .get_or_init(DeleteFileIndex::empty),
+            )
+        } else {
+            max_manifests.and_then(|_| plan_context.paged_delete_index.get())
+        };
+        let (delete_file_idx, delete_channels) = match ready_index {
             Some(index) => (index.clone(), None),
             None => {
-                let (index, tx) = DeleteFileIndex::new(self.runtime.clone());
-                (index, Some(tx))
+                let (index, file_tx) = DeleteFileIndex::new(self.runtime.clone());
+                let (entry_tx, entry_rx) = channel(concurrency_limit_manifest_files);
+                (index, Some((entry_tx, entry_rx, file_tx)))
             }
         };
         let (contexts, next_manifest) = plan_context
@@ -606,9 +614,7 @@ impl TableScan {
                 cursor.map(|c| c.next_manifest),
                 max_manifests,
                 &manifest_entry_data_ctx_tx,
-                cached_index
-                    .is_none()
-                    .then_some(&manifest_entry_delete_ctx_tx),
+                delete_channels.as_ref().map(|(entry_tx, ..)| entry_tx),
                 &delete_file_idx,
             )
             .await?;
@@ -622,7 +628,6 @@ impl TableScan {
 
         let mut channel_for_manifest_error = file_scan_task_tx.clone();
         let mut channel_for_data_manifest_entry_error = file_scan_task_tx.clone();
-        let mut channel_for_delete_manifest_entry_error = file_scan_task_tx.clone();
 
         let rt = self.runtime.clone();
 
@@ -641,7 +646,8 @@ impl TableScan {
         });
 
         // Process the delete file [`ManifestEntry`] stream in parallel
-        if let Some(delete_file_tx) = delete_file_tx {
+        if let Some((_, manifest_entry_delete_ctx_rx, delete_file_tx)) = delete_channels {
+            let mut channel_for_delete_manifest_entry_error = file_scan_task_tx.clone();
             let rt = rt.clone();
             let rt_inner = rt.clone();
             rt.cpu().spawn(async move {
@@ -707,7 +713,7 @@ impl TableScan {
             });
         }
 
-        let tasks = if next_cursor.is_some() && cached_index.is_none() {
+        let tasks = if next_cursor.is_some() && ready_index.is_none() {
             // Publish only on clean EOF: an incomplete stream could have built
             // a partial delete index after a manifest read or evaluation error.
             let cache = plan_context.paged_delete_index.clone();
@@ -3665,9 +3671,13 @@ pub mod tests {
             .err()
             .unwrap();
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
-        let err = incremental.plan_files_page(None, one).await.err().unwrap();
-        assert_eq!(err.kind(), ErrorKind::FeatureUnsupported);
-        assert!(err.message().contains("delete manifests"));
+        for err in [
+            incremental.plan_files_page(None, one).await.err().unwrap(),
+            incremental.plan_files().await.err().unwrap(),
+        ] {
+            assert_eq!(err.kind(), ErrorKind::FeatureUnsupported);
+            assert!(err.message().contains("delete manifests"));
+        }
         let empty = TableTestFixture::new_empty().table.scan().build().unwrap();
         assert_eq!(
             empty
