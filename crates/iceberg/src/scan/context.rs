@@ -857,6 +857,7 @@ mod tests {
             1,
         )])
         .await;
+        let second = head(&table);
         let table = merge_append_files(table.clone(), vec![make_data_file(
             &table,
             "data/3.parquet",
@@ -874,10 +875,41 @@ mod tests {
             .unwrap();
         assert_eq!(manifests.entries().len(), 1);
 
-        assert_eq!(planned(&table, first, third).await, vec![
-            "data/2.parquet",
-            "data/3.parquet"
-        ]);
+        // The range walk sees the merged manifest before it needs the older list.
+        let scan = table
+            .scan()
+            .from_snapshot_id(first)
+            .to_snapshot_id(third)
+            .build()
+            .unwrap();
+        let older_list = table
+            .metadata()
+            .snapshot_by_id(second)
+            .unwrap()
+            .manifest_list();
+        let io = table.file_io();
+        let saved = io.new_input(older_list).unwrap().read().await.unwrap();
+        io.delete(older_list).await.unwrap();
+
+        let two = 2.try_into().unwrap();
+        let err = scan
+            .plan_files_page(None, two)
+            .await
+            .err()
+            .expect("older manifest list is missing");
+        assert!(err.to_string().contains(older_list), "{err}");
+
+        io.new_output(older_list)
+            .unwrap()
+            .write(saved)
+            .await
+            .unwrap();
+        let retry = scan.plan_files_page(None, two).await.unwrap();
+        let expected = ["data/2.parquet", "data/3.parquet"];
+        assert_eq!(paths(retry.tasks).await, expected);
+        assert!(retry.next_cursor.is_none());
+
+        assert_eq!(planned(&table, first, third).await, expected);
     }
 
     /// Files an append or an overwrite added are read, and a replace --
