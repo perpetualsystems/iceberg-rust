@@ -459,7 +459,9 @@ impl PlanContext {
                         "Incremental scan does not support delete manifests",
                     ));
                 }
-                visit(manifest_file, &snapshot_ids)?;
+                if manifest_file.has_added_files() {
+                    visit(manifest_file, &snapshot_ids)?;
+                }
             }
         }
         Ok(snapshot_ids)
@@ -475,10 +477,12 @@ mod tests {
     use crate::ErrorKind;
     use crate::expr::Reference;
     use crate::scan::{FileScanCursor, FileScanTaskStream};
-    use crate::spec::{Datum, Literal, Operation, Schema, Snapshot, Struct};
+    use crate::spec::{
+        Datum, Literal, ManifestFile, ManifestListWriter, Operation, Schema, Snapshot, Struct,
+    };
     use crate::table::Table;
     use crate::transaction::tests::{
-        append_files, apply_updates_to_table, make_data_file, make_v2_minimal_table,
+        append_files, apply_updates_to_table, make_data_file, make_v1_table, make_v2_minimal_table,
         merge_append_files,
     };
     use crate::transaction::{Transaction, TransactionAction};
@@ -710,6 +714,46 @@ mod tests {
             .expect("resuming would bind y to a different field");
         assert_eq!(err.kind(), ErrorKind::DataInvalid);
         assert!(err.message().contains("schema"));
+    }
+
+    #[tokio::test]
+    async fn incremental_planners_skip_known_zero_additions_and_read_unknown_counts() {
+        let table = append_one(make_v1_table(), "added.parquet").await;
+        let end = table.metadata().current_snapshot().unwrap();
+        let list = table.manifest_list_reader(end).load().await.unwrap();
+        let mut added = list.entries()[0].clone();
+        // V1 lists may omit the count even when the manifest contains additions.
+        added.added_files_count = None;
+        // No backing file: opening this existing-only manifest would fail the scan.
+        let existing_only = ManifestFile {
+            manifest_path: format!("{}.unavailable", added.manifest_path),
+            added_files_count: Some(0),
+            added_rows_count: Some(0),
+            existing_files_count: Some(1),
+            existing_rows_count: Some(1),
+            ..added.clone()
+        };
+        let list_path = format!("{}.counts.avro", end.manifest_list());
+        let output = table.file_io().new_output(&list_path).unwrap();
+        let mut writer =
+            ManifestListWriter::v1(output.writer().await.unwrap(), end.snapshot_id(), None);
+        writer
+            .add_manifests([existing_only, added].into_iter())
+            .unwrap();
+        writer.close().await.unwrap();
+        let end_id = end.snapshot_id();
+        let table = with_snapshot(&table, end_id, |s| s.manifest_list = list_path);
+        let scan = table.scan().to_snapshot_id(end_id).build().unwrap();
+
+        assert_eq!(paths(scan.plan_files().await.unwrap()).await, [
+            "added.parquet"
+        ]);
+        let page = scan
+            .plan_files_page(None, 1.try_into().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(paths(page.tasks).await, ["added.parquet"]);
+        assert!(page.next_cursor.is_none());
     }
 
     #[tokio::test]
