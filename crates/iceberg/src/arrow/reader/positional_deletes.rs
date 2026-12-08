@@ -184,7 +184,7 @@ mod tests {
             .set_num_rows(num_rows)
             .set_total_byte_size(2000)
             .set_column_metadata(columns)
-            .set_ordinal(ordinal)
+            .set_ordinal(ordinal.into())
             .build()
             .unwrap()
     }
