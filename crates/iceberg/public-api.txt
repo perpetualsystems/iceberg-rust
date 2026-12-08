@@ -1278,6 +1278,25 @@ pub const iceberg::puffin::APACHE_DATASKETCHES_THETA_V1: &str
 pub const iceberg::puffin::CREATED_BY_PROPERTY: &str
 pub const iceberg::puffin::DELETION_VECTOR_V1: &str
 pub mod iceberg::scan
+pub struct iceberg::scan::FileScanCursor
+impl iceberg::scan::FileScanCursor
+pub fn iceberg::scan::FileScanCursor::snapshot_id(&self) -> i64
+impl core::clone::Clone for iceberg::scan::FileScanCursor
+pub fn iceberg::scan::FileScanCursor::clone(&self) -> iceberg::scan::FileScanCursor
+impl core::cmp::Eq for iceberg::scan::FileScanCursor
+impl core::cmp::PartialEq for iceberg::scan::FileScanCursor
+pub fn iceberg::scan::FileScanCursor::eq(&self, other: &iceberg::scan::FileScanCursor) -> bool
+impl core::fmt::Debug for iceberg::scan::FileScanCursor
+pub fn iceberg::scan::FileScanCursor::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for iceberg::scan::FileScanCursor
+impl core::marker::StructuralPartialEq for iceberg::scan::FileScanCursor
+impl serde_core::ser::Serialize for iceberg::scan::FileScanCursor
+pub fn iceberg::scan::FileScanCursor::serialize<__S>(&self, __serializer: __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for iceberg::scan::FileScanCursor
+pub fn iceberg::scan::FileScanCursor::deserialize<__D>(__deserializer: __D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+#[non_exhaustive] pub struct iceberg::scan::FileScanPage
+pub iceberg::scan::FileScanPage::next_cursor: core::option::Option<iceberg::scan::FileScanCursor>
+pub iceberg::scan::FileScanPage::tasks: iceberg::scan::FileScanTaskStream
 pub struct iceberg::scan::FileScanTask
 pub iceberg::scan::FileScanTask::column_sizes: core::option::Option<std::collections::hash::map::HashMap<i32, u64>>
 pub iceberg::scan::FileScanTask::lower_bounds: core::option::Option<std::collections::hash::map::HashMap<i32, iceberg::spec::Datum>>
@@ -1360,6 +1379,7 @@ pub struct iceberg::scan::TableScan
 impl iceberg::scan::TableScan
 pub fn iceberg::scan::TableScan::column_names(&self) -> core::option::Option<&[alloc::string::String]>
 pub async fn iceberg::scan::TableScan::plan_files(&self) -> iceberg::Result<iceberg::scan::FileScanTaskStream>
+pub async fn iceberg::scan::TableScan::plan_files_page(&self, cursor: core::option::Option<iceberg::scan::FileScanCursor>, max_manifests: core::num::nonzero::NonZeroUsize) -> iceberg::Result<iceberg::scan::FileScanPage>
 pub fn iceberg::scan::TableScan::snapshot(&self) -> core::option::Option<&iceberg::spec::SnapshotRef>
 pub async fn iceberg::scan::TableScan::to_arrow(&self) -> iceberg::Result<iceberg::scan::ArrowRecordBatchStream>
 impl core::fmt::Debug for iceberg::scan::TableScan
