@@ -37,6 +37,23 @@ use crate::spec::{
 use crate::util::snapshot::ancestors_between;
 use crate::{Error, ErrorKind, Result};
 
+const MANIFEST_ENTRY_BATCH_SIZE: usize = 32;
+
+pub(super) enum ManifestEntryBatch {
+    Single(ManifestEntryContext),
+    Batch(Vec<ManifestEntryContext>),
+}
+
+impl ManifestEntryBatch {
+    pub(super) fn into_entries(self) -> impl Iterator<Item = ManifestEntryContext> {
+        let (single, batch) = match self {
+            Self::Single(entry) => (Some(entry), Vec::new()),
+            Self::Batch(entries) => (None, entries),
+        };
+        single.into_iter().chain(batch)
+    }
+}
+
 /// Unique data manifests in newest-snapshot-first order and the snapshots
 /// whose added entries belong to the incremental scan.
 #[derive(Debug)]
@@ -50,7 +67,7 @@ pub(super) struct IncrementalManifests {
 pub(crate) struct ManifestFileContext {
     manifest_file: ManifestFile,
 
-    sender: Sender<ManifestEntryContext>,
+    sender: Sender<ManifestEntryBatch>,
 
     field_ids: Arc<Vec<i32>>,
     bound_predicates: Option<Arc<BoundPredicates>>,
@@ -88,6 +105,7 @@ impl ManifestFileContext {
     pub(crate) async fn fetch_manifest_and_stream_manifest_entries(
         self,
         cpu: &RuntimeHandle,
+        batch_entries: bool,
     ) -> Result<()> {
         let ManifestFileContext {
             object_cache,
@@ -109,19 +127,20 @@ impl ManifestFileContext {
             .get_manifest_with_cpu(&manifest_file, Some(cpu))
             .await?;
 
-        for manifest_entry in manifest.entries() {
-            if let Some(ids) = &incremental_snapshot_ids
-                && (manifest_entry.status() != crate::spec::ManifestStatus::Added
-                    || manifest_entry.data_file().content_type()
-                        != crate::spec::DataContentType::Data
-                    || manifest_entry
-                        .snapshot_id()
-                        .is_some_and(|id| !ids.contains(&id)))
-            {
-                continue;
-            }
-            let manifest_entry_context = ManifestEntryContext {
-                // TODO: refactor to avoid the expensive ManifestEntry clone
+        let mut entries = manifest
+            .entries()
+            .iter()
+            .filter(|manifest_entry| {
+                !incremental_snapshot_ids.as_ref().is_some_and(|ids| {
+                    manifest_entry.status() != crate::spec::ManifestStatus::Added
+                        || manifest_entry.data_file().content_type()
+                            != crate::spec::DataContentType::Data
+                        || manifest_entry
+                            .snapshot_id()
+                            .is_some_and(|id| !ids.contains(&id))
+                })
+            })
+            .map(|manifest_entry| ManifestEntryContext {
                 manifest_entry: manifest_entry.clone(),
                 expression_evaluator_cache: expression_evaluator_cache.clone(),
                 field_ids: field_ids.clone(),
@@ -133,12 +152,28 @@ impl ManifestFileContext {
                 case_sensitive,
                 partition_spec: partition_spec.clone(),
                 unified_partition_type: unified_partition_type.clone(),
-            };
+            });
 
-            sender
-                .send(manifest_entry_context)
-                .map_err(|_| Error::new(ErrorKind::Unexpected, "mpsc channel SendError"))
-                .await?;
+        let send_error = |_| Error::new(ErrorKind::Unexpected, "mpsc channel SendError");
+        if batch_entries {
+            loop {
+                let mut batch = Vec::with_capacity(MANIFEST_ENTRY_BATCH_SIZE);
+                batch.extend(entries.by_ref().take(MANIFEST_ENTRY_BATCH_SIZE));
+                if batch.is_empty() {
+                    break;
+                }
+                sender
+                    .send(ManifestEntryBatch::Batch(batch))
+                    .map_err(send_error)
+                    .await?;
+            }
+        } else {
+            for entry in entries {
+                sender
+                    .send(ManifestEntryBatch::Single(entry))
+                    .map_err(send_error)
+                    .await?;
+            }
         }
 
         Ok(())
@@ -264,10 +299,10 @@ impl PlanContext {
         &self,
         next_manifest: Option<usize>,
         max_manifests: Option<NonZeroUsize>,
-        data_sender: &Sender<ManifestEntryContext>,
-        delete_sender: Option<&Sender<ManifestEntryContext>>,
+        data_sender: &Sender<ManifestEntryBatch>,
+        delete_sender: Option<&Sender<ManifestEntryBatch>>,
         delete_index: &DeleteFileIndex,
-    ) -> Result<(Vec<ManifestFileContext>, Option<usize>)> {
+    ) -> Result<(Vec<ManifestFileContext>, Option<usize>, bool)> {
         let mut contexts = Vec::new();
         if let Some(scan) = &self.incremental
             && max_manifests.is_none()
@@ -284,7 +319,8 @@ impl PlanContext {
                 )
             })
             .await?;
-            return Ok((contexts, None));
+            // The incremental manifest walk rejects delete manifests.
+            return Ok((contexts, None, true));
         }
 
         let snapshot_list;
@@ -334,14 +370,23 @@ impl PlanContext {
                 break;
             }
         }
-        Ok((contexts, (end < entries.len()).then_some(end)))
+        // Delete manifests can affect every page, including pages that reuse an
+        // already-built index. Keep per-entry scheduling for those snapshots.
+        let batch_entries = entries
+            .iter()
+            .all(|manifest| manifest.content != ManifestContentType::Deletes);
+        Ok((
+            contexts,
+            (end < entries.len()).then_some(end),
+            batch_entries,
+        ))
     }
 
     fn append_manifest_context(
         &self,
         contexts: &mut Vec<ManifestFileContext>,
         manifest_file: &ManifestFile,
-        sender: &Sender<ManifestEntryContext>,
+        sender: &Sender<ManifestEntryBatch>,
         delete_file_index: &DeleteFileIndex,
         incremental_snapshot_ids: Option<&Arc<HashSet<i64>>>,
     ) -> Result<()> {
@@ -572,6 +617,25 @@ mod tests {
     async fn append_one(table: Table, path: &str) -> Table {
         let file = make_data_file(&table, path, 1);
         append_files(table, vec![file]).await
+    }
+
+    #[tokio::test]
+    async fn snapshot_planning_keeps_the_final_partial_batch() {
+        let table = make_v2_minimal_table();
+        let count = 2 * super::MANIFEST_ENTRY_BATCH_SIZE + 3;
+        let expected: Vec<_> = (0..count).map(|index| format!("file-{index:03}")).collect();
+        let files = expected
+            .iter()
+            .map(|path| make_data_file(&table, path, 1))
+            .collect();
+        let table = append_files(table, files).await;
+        let scan = table.scan().with_concurrency_limit(1).build().unwrap();
+        let page = scan
+            .plan_files_page(None, 1.try_into().unwrap())
+            .await
+            .unwrap();
+        assert!(page.next_cursor.is_none());
+        assert_eq!(paths(page.tasks).await, expected);
     }
 
     #[tokio::test]

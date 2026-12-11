@@ -617,7 +617,7 @@ impl TableScan {
                 (index, Some((entry_tx, entry_rx, file_tx)))
             }
         };
-        let (contexts, next_manifest) = plan_context
+        let (contexts, next_manifest, batch_entries) = plan_context
             .plan_manifest_contexts(
                 cursor.map(|c| c.next_manifest),
                 max_manifests,
@@ -645,7 +645,7 @@ impl TableScan {
             let result = futures::stream::iter(contexts)
                 .map(Ok)
                 .try_for_each_concurrent(concurrency_limit_manifest_files, |ctx| {
-                    ctx.fetch_manifest_and_stream_manifest_entries(&cpu)
+                    ctx.fetch_manifest_and_stream_manifest_entries(&cpu, batch_entries)
                 })
                 .await;
 
@@ -664,17 +664,17 @@ impl TableScan {
                     .map(|me_ctx| Ok((me_ctx, delete_file_tx.clone())))
                     .try_for_each_concurrent(
                         concurrency_limit_manifest_entries,
-                        |(manifest_entry_context, tx)| {
+                        |(batch, mut tx)| {
                             let rt_inner = rt_inner.clone();
                             async move {
                                 rt_inner
                                     .cpu()
                                     .spawn(async move {
-                                        Self::process_delete_manifest_entry(
-                                            manifest_entry_context,
-                                            tx,
-                                        )
-                                        .await
+                                        for entry in batch.into_entries() {
+                                            Self::process_delete_manifest_entry(entry, &mut tx)
+                                                .await?;
+                                        }
+                                        Ok(())
                                     })
                                     .await?
                             }
@@ -698,17 +698,17 @@ impl TableScan {
                     .map(|me_ctx| Ok((me_ctx, file_scan_task_tx.clone())))
                     .try_for_each_concurrent(
                         concurrency_limit_manifest_entries,
-                        |(manifest_entry_context, tx)| {
+                        |(batch, mut tx)| {
                             let rt_inner = rt_inner.clone();
                             async move {
                                 rt_inner
                                     .cpu()
                                     .spawn(async move {
-                                        Self::process_data_manifest_entry(
-                                            manifest_entry_context,
-                                            tx,
-                                        )
-                                        .await
+                                        for entry in batch.into_entries() {
+                                            Self::process_data_manifest_entry(entry, &mut tx)
+                                                .await?;
+                                        }
+                                        Ok(())
                                     })
                                     .await?
                             }
@@ -779,7 +779,7 @@ impl TableScan {
 
     async fn process_data_manifest_entry(
         manifest_entry_context: ManifestEntryContext,
-        mut file_scan_task_tx: Sender<Result<FileScanTask>>,
+        file_scan_task_tx: &mut Sender<Result<FileScanTask>>,
     ) -> Result<()> {
         // skip processing this manifest entry if it has been marked as deleted
         if !manifest_entry_context.manifest_entry.is_alive() {
@@ -836,7 +836,7 @@ impl TableScan {
 
     async fn process_delete_manifest_entry(
         manifest_entry_context: ManifestEntryContext,
-        mut delete_file_ctx_tx: Sender<DeleteFileContext>,
+        delete_file_ctx_tx: &mut Sender<DeleteFileContext>,
     ) -> Result<()> {
         // skip processing this manifest entry if it has been marked as deleted
         if !manifest_entry_context.manifest_entry.is_alive() {
