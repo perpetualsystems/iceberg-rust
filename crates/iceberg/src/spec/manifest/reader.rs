@@ -26,7 +26,7 @@ use crate::spec::{ManifestContentType, ManifestEntry, ManifestFile};
 use crate::{Error, ErrorKind};
 
 // Bound CPU work across concurrent scans while letting each scan fetch ahead.
-static SCAN_MANIFEST_DECODERS: Semaphore = Semaphore::const_new(4);
+static SCAN_MANIFEST_DECODERS: Semaphore = Semaphore::const_new(6);
 
 /// Reads a manifest file referenced by a manifest list entry, transparently
 /// decrypting it when the entry records key metadata.
