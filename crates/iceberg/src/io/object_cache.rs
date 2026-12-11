@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use crate::encryption::EncryptionManager;
 use crate::io::FileIO;
+use crate::runtime::RuntimeHandle;
 use crate::spec::{
     FormatVersion, Manifest, ManifestFile, ManifestList, ManifestListReader, ManifestReader,
     SchemaId, SnapshotRef, TableMetadataRef,
@@ -105,11 +106,17 @@ impl ObjectCache {
     /// Retrieves an Arc [`Manifest`] from the cache
     /// or retrieves one from FileIO and parses it if not present
     pub(crate) async fn get_manifest(&self, manifest_file: &ManifestFile) -> Result<Arc<Manifest>> {
+        self.get_manifest_with_cpu(manifest_file, None).await
+    }
+
+    pub(crate) async fn get_manifest_with_cpu(
+        &self,
+        manifest_file: &ManifestFile,
+        cpu: Option<&RuntimeHandle>,
+    ) -> Result<Arc<Manifest>> {
+        let read = || ManifestReader::new(self.file_io.clone()).read_with_cpu(manifest_file, cpu);
         if self.cache_disabled {
-            return ManifestReader::new(self.file_io.clone())
-                .read(manifest_file)
-                .await
-                .map(Arc::new);
+            return read().await.map(Arc::new);
         }
 
         let key = CachedObjectKey::Manifest((
@@ -120,7 +127,11 @@ impl ObjectCache {
         let cache_entry = self
             .cache
             .entry_by_ref(&key)
-            .or_try_insert_with(self.fetch_and_parse_manifest(manifest_file))
+            .or_try_insert_with(async {
+                read()
+                    .await
+                    .map(|manifest| CachedItem::Manifest(Arc::new(manifest)))
+            })
             .await
             .map_err(|err| {
                 Error::new(
@@ -189,14 +200,6 @@ impl ObjectCache {
         }
     }
 
-    async fn fetch_and_parse_manifest(&self, manifest_file: &ManifestFile) -> Result<CachedItem> {
-        let manifest = ManifestReader::new(self.file_io.clone())
-            .read(manifest_file)
-            .await?;
-
-        Ok(CachedItem::Manifest(Arc::new(manifest)))
-    }
-
     async fn fetch_and_parse_manifest_list(
         &self,
         snapshot: &SnapshotRef,
@@ -227,6 +230,7 @@ mod tests {
     use super::*;
     use crate::TableIdent;
     use crate::io::{FileIO, OutputFile};
+    use crate::runtime::Runtime;
     use crate::spec::{
         DataContentType, DataFileBuilder, DataFileFormat, Literal, ManifestEntry,
         ManifestListWriter, ManifestStatus, ManifestWriterBuilder, Struct, TableMetadata,
@@ -370,7 +374,10 @@ mod tests {
         assert_eq!(result_manifest_list.entries().len(), 1);
 
         let manifest_file = result_manifest_list.entries().first().unwrap();
-        let result_manifest = object_cache.get_manifest(manifest_file).await.unwrap();
+        let result_manifest = object_cache
+            .get_manifest_with_cpu(manifest_file, Some(fixture.table.runtime().cpu()))
+            .await
+            .unwrap();
 
         assert_eq!(
             result_manifest
@@ -416,8 +423,22 @@ mod tests {
 
         let manifest_file = result_manifest_list.entries().first().unwrap();
 
-        // not in cache
-        let result_manifest = object_cache.get_manifest(manifest_file).await.unwrap();
+        // A miss must use the scan's CPU runtime. A failed join must remain retryable.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let stopped = Runtime::new(&rt);
+        rt.shutdown_background();
+        let err = object_cache
+            .get_manifest_with_cpu(manifest_file, Some(stopped.cpu()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unexpected);
+
+        let result_manifest = object_cache
+            .get_manifest_with_cpu(manifest_file, Some(fixture.table.runtime().cpu()))
+            .await
+            .unwrap();
 
         assert_eq!(
             result_manifest
@@ -431,20 +452,12 @@ mod tests {
             "1.parquet"
         );
 
-        // retrieve cached version
-        let result_manifest = object_cache.get_manifest(manifest_file).await.unwrap();
-
-        assert_eq!(
-            result_manifest
-                .entries()
-                .first()
-                .unwrap()
-                .file_path()
-                .split("/")
-                .last()
-                .unwrap(),
-            "1.parquet"
-        );
+        // A hit is already decoded and does not need a live CPU runtime.
+        let cached = object_cache
+            .get_manifest_with_cpu(manifest_file, Some(stopped.cpu()))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&result_manifest, &cached));
     }
 
     #[tokio::test]

@@ -25,6 +25,7 @@ use futures::{SinkExt, TryFutureExt};
 use crate::delete_file_index::DeleteFileIndex;
 use crate::expr::BoundPredicate;
 use crate::io::object_cache::ObjectCache;
+use crate::runtime::RuntimeHandle;
 use crate::scan::{
     BoundPredicates, ExpressionEvaluatorCache, FileScanTask, ManifestEvaluatorCache,
     PartitionFilterCache,
@@ -84,7 +85,10 @@ pub(crate) struct ManifestEntryContext {
 impl ManifestFileContext {
     /// Consumes this [`ManifestFileContext`], fetching its Manifest from FileIO and then
     /// streaming its constituent [`ManifestEntries`] to the channel provided in the context
-    pub(crate) async fn fetch_manifest_and_stream_manifest_entries(self) -> Result<()> {
+    pub(crate) async fn fetch_manifest_and_stream_manifest_entries(
+        self,
+        cpu: &RuntimeHandle,
+    ) -> Result<()> {
         let ManifestFileContext {
             object_cache,
             manifest_file,
@@ -101,7 +105,9 @@ impl ManifestFileContext {
             incremental_snapshot_ids,
         } = self;
 
-        let manifest = object_cache.get_manifest(&manifest_file).await?;
+        let manifest = object_cache
+            .get_manifest_with_cpu(&manifest_file, Some(cpu))
+            .await?;
 
         for manifest_entry in manifest.entries() {
             if let Some(ids) = &incremental_snapshot_ids
