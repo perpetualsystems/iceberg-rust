@@ -640,11 +640,12 @@ impl TableScan {
         let rt = self.runtime.clone();
 
         // Concurrently load all [`Manifest`]s and stream their [`ManifestEntry`]s
+        let cpu = rt.cpu().clone();
         rt.io().spawn(async move {
             let result = futures::stream::iter(contexts)
                 .map(Ok)
-                .try_for_each_concurrent(concurrency_limit_manifest_files, |ctx| async move {
-                    ctx.fetch_manifest_and_stream_manifest_entries().await
+                .try_for_each_concurrent(concurrency_limit_manifest_files, |ctx| {
+                    ctx.fetch_manifest_and_stream_manifest_entries(&cpu)
                 })
                 .await;
 

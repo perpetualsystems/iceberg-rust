@@ -15,12 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use tokio::sync::Semaphore;
+
 use super::Manifest;
 use crate::encryption::{EncryptedInputFile, StandardKeyMetadata};
 use crate::error::Result;
 use crate::io::FileIO;
+use crate::runtime::RuntimeHandle;
 use crate::spec::{ManifestContentType, ManifestEntry, ManifestFile};
 use crate::{Error, ErrorKind};
+
+// Bound CPU work across concurrent scans while letting each scan fetch ahead.
+static SCAN_MANIFEST_DECODERS: Semaphore = Semaphore::const_new(4);
 
 /// Reads a manifest file referenced by a manifest list entry, transparently
 /// decrypting it when the entry records key metadata.
@@ -37,6 +43,14 @@ impl ManifestReader {
     /// Read, decrypt, parse and return the manifest described by
     /// `manifest_file`.
     pub async fn read(self, manifest_file: &ManifestFile) -> Result<Manifest> {
+        self.read_with_cpu(manifest_file, None).await
+    }
+
+    pub(crate) async fn read_with_cpu(
+        self,
+        manifest_file: &ManifestFile,
+        cpu: Option<&RuntimeHandle>,
+    ) -> Result<Manifest> {
         let input_file = self.file_io.new_input(&manifest_file.manifest_path)?;
         let key_metadata = manifest_file
             .key_metadata
@@ -52,7 +66,20 @@ impl ManifestReader {
             None => input_file.read().await?,
         };
 
-        let (metadata, mut entries) = Manifest::try_from_avro_bytes(&bytes)?;
+        let (metadata, mut entries) = if let Some(cpu) = cpu {
+            let permit = SCAN_MANIFEST_DECODERS
+                .acquire()
+                .await
+                .expect("the static manifest decoder semaphore is never closed");
+            cpu.spawn_blocking(move || {
+                // An abandoned read can leave its blocking decode running.
+                let _permit = permit;
+                Manifest::try_from_avro_bytes(&bytes)
+            })
+            .await??
+        } else {
+            Manifest::try_from_avro_bytes(&bytes)?
+        };
 
         for entry in &mut entries {
             entry.inherit_data(manifest_file);
