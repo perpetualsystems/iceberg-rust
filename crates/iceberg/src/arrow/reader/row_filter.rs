@@ -105,15 +105,18 @@ impl ArrowReader {
         field_id_map: &HashMap<i32, usize>,
         snapshot_schema: &Schema,
     ) -> Result<Option<RowSelection>> {
-        let Some(column_index) = parquet_metadata.column_index() else {
+        let Some(page_index_provider) = parquet_metadata.page_index() else {
+            tracing::debug!("Page index was absent while reading this file");
+            return Ok(None);
+        };
+        if !page_index_provider.has_column_indexes() {
             tracing::debug!("ColumnIndex was absent while reading this file");
             return Ok(None);
-        };
-
-        let Some(offset_index) = parquet_metadata.offset_index() else {
+        }
+        if !page_index_provider.has_offset_indexes() {
             tracing::debug!("OffsetIndex was absent while reading this file");
             return Ok(None);
-        };
+        }
 
         // If all row groups were filtered out, return an empty RowSelection (select no rows)
         //
@@ -125,14 +128,15 @@ impl ArrowReader {
 
         let mut selected_row_groups_idx = 0;
 
-        let page_index = column_index
-            .iter()
-            .enumerate()
-            .zip(offset_index)
-            .zip(parquet_metadata.row_groups());
-
         let mut results = Vec::new();
-        for (((idx, column_index), offset_index), row_group_metadata) in page_index {
+        for (idx, row_group_metadata) in parquet_metadata.row_groups().iter().enumerate() {
+            let num_columns = row_group_metadata.columns().len();
+            let column_index = (0..num_columns)
+                .map(|column_idx| page_index_provider.column_index(idx, column_idx))
+                .collect::<Vec<_>>();
+            let offset_index = (0..num_columns)
+                .map(|column_idx| page_index_provider.offset_index(idx, column_idx))
+                .collect::<Vec<_>>();
             if let Some(selected_row_groups) = selected_row_groups {
                 // skip row groups that aren't present in selected_row_groups
                 if idx == selected_row_groups[selected_row_groups_idx] {
@@ -144,8 +148,8 @@ impl ArrowReader {
 
             let selections_for_page = PageIndexEvaluator::eval(
                 predicate,
-                column_index,
-                offset_index,
+                &column_index,
+                &offset_index,
                 row_group_metadata,
                 field_id_map,
                 snapshot_schema,
@@ -222,8 +226,12 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use futures::TryStreamExt;
     use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
-    use parquet::basic::Compression;
-    use parquet::file::metadata::{FileMetaData, ParquetMetaData, ParquetMetaDataBuilder};
+    use parquet::basic::{Compression, Type as ParquetType};
+    use parquet::file::metadata::page_index::{PageIndex, PageIndexBuilder};
+    use parquet::file::metadata::{
+        ColumnIndexBuilder, FileMetaData, OffsetIndexBuilder, ParquetMetaData,
+        ParquetMetaDataBuilder,
+    };
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
     use parquet::schema::parser::parse_message_type;
     use parquet::schema::types::SchemaDescriptor;
@@ -879,13 +887,39 @@ mod tests {
         Arc::new(ParquetMetaDataBuilder::new(file_meta).build())
     }
 
+    fn page_index(include_column_index: bool, include_offset_index: bool) -> Arc<PageIndex> {
+        let mut builder = PageIndexBuilder::new(1, 1);
+        if include_column_index {
+            let mut column_index = ColumnIndexBuilder::new(ParquetType::INT32);
+            column_index.append(
+                false,
+                1_i32.to_le_bytes().to_vec(),
+                2_i32.to_le_bytes().to_vec(),
+                0,
+                None,
+            );
+            builder
+                .try_put_column_index(column_index.build().unwrap(), 0, 0)
+                .unwrap();
+        }
+        if include_offset_index {
+            let mut offset_index = OffsetIndexBuilder::new();
+            offset_index.append_row_count(1);
+            offset_index.append_offset_and_size(0, 1);
+            builder
+                .try_put_offset_index(offset_index.build(), 0, 0)
+                .unwrap();
+        }
+        Arc::new(builder.build())
+    }
+
     fn metadata_column_index_only() -> Arc<ParquetMetaData> {
         let msg_type = parse_message_type("message schema { REQUIRED INT32 x; }").unwrap();
         let schema_desc = Arc::new(SchemaDescriptor::new(Arc::new(msg_type)));
         let file_meta = FileMetaData::new(2, 0, None, None, schema_desc, None);
         Arc::new(
             ParquetMetaDataBuilder::new(file_meta)
-                .set_column_index(Some(vec![]))
+                .set_page_index(Some(page_index(true, false)))
                 .build(),
         )
     }
@@ -896,8 +930,7 @@ mod tests {
         let file_meta = FileMetaData::new(2, 0, None, None, schema_desc, None);
         Arc::new(
             ParquetMetaDataBuilder::new(file_meta)
-                .set_column_index(Some(vec![]))
-                .set_offset_index(Some(vec![]))
+                .set_page_index(Some(page_index(true, true)))
                 .build(),
         )
     }
@@ -1116,11 +1149,15 @@ mod tests {
             let f = File::open(&file_path).unwrap();
             let rdr = SerializedFileReader::new(f).unwrap();
             assert!(
-                rdr.metadata().column_index().is_none(),
+                rdr.metadata()
+                    .page_index()
+                    .is_none_or(|index| !index.has_column_indexes()),
                 "test fixture must produce a file without a column index"
             );
             assert!(
-                rdr.metadata().offset_index().is_none(),
+                rdr.metadata()
+                    .page_index()
+                    .is_none_or(|index| !index.has_offset_indexes()),
                 "test fixture must a product a file without offset index"
             )
         }

@@ -204,8 +204,23 @@ impl RecordBatchPartitionSplitter {
                 row,
             );
 
-            // filter the RecordBatch
-            partition_batches.push((partition_key, filter_record_batch(batch, &filter_array)?));
+            // filter the RecordBatch and remove the projected partition helper column before
+            // returning data batches; it is routing metadata, not table data
+            let partition_batch = filter_record_batch(batch, &filter_array)?;
+            let partition_batch = if self.calculator.is_none() {
+                match batch.schema().index_of(PROJECTED_PARTITION_VALUE_COLUMN) {
+                    Ok(partition_column_index) => {
+                        let projected_columns = (0..partition_batch.num_columns())
+                            .filter(|column_index| *column_index != partition_column_index)
+                            .collect::<Vec<_>>();
+                        partition_batch.project(&projected_columns)?
+                    }
+                    Err(_) => partition_batch,
+                }
+            } else {
+                partition_batch
+            };
+            partition_batches.push((partition_key, partition_batch));
         }
 
         Ok(partition_batches)
