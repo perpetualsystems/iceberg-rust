@@ -51,7 +51,7 @@ enum DeleteFileIndexState {
     Failed(Box<Error>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct PopulatedDeleteFileIndex {
     global_equality_deletes: Vec<Arc<DeleteFileContext>>,
     eq_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>>,
@@ -101,6 +101,13 @@ fn clone_failed_index_error(err: &Error) -> Error {
 }
 
 impl DeleteFileIndex {
+    /// An immediately usable index for scans that have no delete files.
+    pub(crate) fn empty() -> Self {
+        Self {
+            state: Arc::new(RwLock::new(DeleteFileIndexState::Populated(Box::default()))),
+        }
+    }
+
     /// create a new `DeleteFileIndex` along with the sender that populates it with delete files
     pub(crate) fn new(runtime: Runtime) -> (DeleteFileIndex, Sender<DeleteFileContext>) {
         // TODO: what should the channel limit be?

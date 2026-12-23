@@ -36,7 +36,10 @@ pub(crate) enum CachedItem {
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
 pub(crate) enum CachedObjectKey {
-    ManifestList((String, FormatVersion, SchemaId)),
+    // The schema id is optional on a snapshot: a writer may omit it, and a
+    // range read loads the list of every snapshot between its bounds, not
+    // only one that has it.
+    ManifestList((String, FormatVersion, Option<SchemaId>)),
     // The manifest-level `first_row_id` is part of the key because the parsed
     // manifest inherits it onto its entries: the same physical manifest can be
     // referenced with different offsets across snapshots and branches, so it
@@ -159,7 +162,7 @@ impl ObjectCache {
         let key = CachedObjectKey::ManifestList((
             snapshot.manifest_list().to_string(),
             table_metadata.format_version,
-            snapshot.schema_id().unwrap(),
+            snapshot.schema_id(),
         ));
         let cache_entry = self
             .cache
