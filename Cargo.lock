@@ -3972,6 +3972,7 @@ dependencies = [
  "bytes",
  "cfg-if 1.0.4",
  "futures",
+ "http",
  "iceberg",
  "iceberg_test_utils",
  "once_cell",
